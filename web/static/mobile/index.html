@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070b16">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="自进化交易系统 · 安卓移动客户端">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./style.css?v=4">
+  <title>自进化交易 · 移动版</title>
+</head>
+<body>
+
+<!-- ============ 服务器连接（首次或切换服务器时显示） ============ -->
+<div id="gate" class="gate" hidden>
+  <div class="gate-card">
+    <div class="gate-logo"><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="none" stroke="#5eead4" stroke-width="1.6" opacity=".5"/><polyline points="8,26 16,18 22,22 32,11" fill="none" stroke="#5eead4" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><polygon points="29,11 33,11 33,15" fill="#5eead4"/></svg></div>
+    <h1>连接交易系统</h1>
+    <p class="muted">填入部署在 NAS 或云服务器上的自进化交易系统地址。手机与服务器需在同一网络，或服务器已开放公网访问。</p>
+    <label for="gateUrl">服务器地址</label>
+    <input id="gateUrl" class="txt" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="例如 http://127.0.0.1:18777">
+    <div id="gatePresets" class="presets"></div>
+    <button id="gateConnect" class="primary-btn" type="button">连接并进入</button>
+    <p id="gateMsg" class="msg" role="status"></p>
+    <p class="muted small">地址只保存在本手机浏览器本地；API Key 等交易凭据仍保存在你的服务器上。如果目标服务器开启了跨站访问保护，请直接在该服务器打开 <code>/mobile/</code> 安装对应应用。</p>
+  </div>
+</div>
+
+<!-- ============ 主界面 ============ -->
+<div id="app" hidden>
+  <header class="hdr">
+    <div class="hdr-row1">
+      <div class="brand"><i></i><span>SELF-EVOLVING TRADER</span><em id="serverTag"></em></div>
+      <div class="hdr-actions">
+        <button type="button" id="btnApi" class="chip-btn accent" aria-label="配置交易 API Key">API Key</button>
+        <button type="button" id="btnPause" class="chip-btn" aria-label="暂停或继续 AI">暂停</button>
+        <button type="button" id="btnEmergency" class="chip-btn danger" aria-label="紧急停止交易">急停</button>
+      </div>
+    </div>
+    <div class="hdr-row2">
+      <div class="sym">
+        <div class="sym-line"><b id="symName">—</b><span class="tf-chip" id="tfChip"></span><span class="trade-pill" id="tradePill">PAPER</span></div>
+        <small id="marketSource">正在连接…</small>
+      </div>
+      <div class="price" id="price">—</div>
+    </div>
+    <div class="hdr-row3">
+      <button type="button" id="aiPill" class="ai-pill" title="点击暂停 / 继续 AI"><i class="ai-dot"></i><span id="aiMain">连接中</span><span id="aiSub">—</span></button>
+      <div class="cd" title="距本根收盘"><span id="cdNum">--:--</span><small id="cdLabel">本根收盘</small></div>
+    </div>
+  </header>
+
+  <section id="marketStrip" class="strip" hidden aria-label="同时监控">
+    <div id="marketList" class="strip-list"></div>
+    <button type="button" id="marketAdd" class="strip-add" aria-label="批量添加市场" title="批量添加市场">＋</button>
+  </section>
+
+  <main id="main">
+    <!-- 图表 -->
+    <section id="page-chart" class="page active">
+      <div class="chart-toolbar">
+        <span id="chartTag" class="chart-tag">主图</span>
+        <div class="seg" id="subSeg">
+          <button type="button" data-sub="main" class="on">主图</button>
+          <button type="button" data-sub="vol">成交量</button>
+          <button type="button" data-sub="htf">大周期</button>
+        </div>
+        <button type="button" id="fitBtn" class="mini-btn" title="回到最新一根">最新</button>
+      </div>
+      <div class="chart-wrap"><div id="mainChart"></div><div id="subChart" hidden></div></div>
+      <div class="chart-hint">左右滑动查看历史 · 双指缩放 · 点「最新」复位</div>
+      <div id="quickPlan" class="quick-plan"></div>
+    </section>
+
+    <!-- 决策 -->
+    <section id="page-decision" class="page">
+      <div id="decCards"></div>
+      <div class="card stream-card">
+        <div class="card-h"><span class="card-t">STREAM · AI 实时分析</span><span id="streamStatus" class="muted small">连接中</span></div>
+        <div id="streamPane" class="stream-pane"><div id="streamEmpty" class="empty">等待 AI 分析…</div></div>
+      </div>
+    </section>
+
+    <!-- 持仓 -->
+    <section id="page-position" class="page">
+      <div id="posCards"></div>
+      <div id="tradingStatus"></div>
+    </section>
+
+    <!-- 时间线 -->
+    <section id="page-timeline" class="page"><div id="tlBox"></div></section>
+
+    <!-- 设置 -->
+    <section id="page-settings" class="page"><div id="settingsBox"></div></section>
+  </main>
+
+  <nav id="nav" class="nav" aria-label="主导航">
+    <button type="button" data-tab="chart" class="on"><svg viewBox="0 0 24 24"><path d="M4 19V5m0 14h16M7 15l4-4 3 2 5-6"/></svg><span>图表</span></button>
+    <button type="button" data-tab="decision"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg><span>决策</span></button>
+    <button type="button" data-tab="position"><i class="dot" id="posDot"></i><svg viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 13 9 5 9-5"/></svg><span>持仓</span></button>
+    <button type="button" data-tab="timeline"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>时间线</span></button>
+    <button type="button" data-tab="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 0 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 0 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 0 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 0 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg><span>设置</span></button>
+  </nav>
+</div>
+
+<!-- ============ 弹窗：批量添加市场 ============ -->
+<dialog id="marketDialog" class="dlg">
+  <form id="marketForm">
+    <h2>批量添加监控</h2>
+    <label for="marketSourceSelect">数据源</label>
+    <select id="marketSourceSelect" class="sel" required></select>
+    <label for="marketSymbols">品种代码（空格 / 逗号 / 换行分隔）</label>
+    <textarea id="marketSymbols" class="txt" rows="3" spellcheck="false" placeholder="BTCUSDT, ETHUSDT" required></textarea>
+    <fieldset><legend>监控周期（可多选）</legend><div id="marketIntervals" class="intervals"></div></fieldset>
+    <p id="marketEstimate" class="note" role="status"></p>
+    <p class="note">每路独立分析并可能产生模型费用；仅币安合约可执行 Demo / 实盘交易。</p>
+    <p id="marketError" class="err-msg" role="alert"></p>
+    <div class="dlg-actions"><button type="button" id="marketCancel" class="btn">取消</button><button type="submit" id="marketSubmit" class="btn primary">添加监控</button></div>
+  </form>
+</dialog>
+
+<!-- ============ 弹窗：交易环境与 API Key ============ -->
+<dialog id="tradingDialog" class="dlg">
+  <form id="tradingForm">
+    <h2>交易环境与 API 配置</h2>
+    <p class="note">模拟盘与实盘使用独立 Key。实盘默认关闭，切换前必须确认账户无持仓、无待触发策略单。</p>
+    <label for="tradingModeSelect">当前交易环境</label>
+    <select id="tradingModeSelect" class="sel"><option value="demo">模拟盘（Demo）</option><option value="live">实盘（Live）</option></select>
+    <label for="demoApiKey">模拟盘 API Key</label>
+    <input id="demoApiKey" class="txt" type="password" autocomplete="new-password" placeholder="留空则保留已保存的 Key">
+    <label for="demoApiSecret">模拟盘 API Secret</label>
+    <input id="demoApiSecret" class="txt" type="password" autocomplete="new-password" placeholder="留空则保留已保存的 Secret">
+    <label for="liveApiKey">实盘 API Key</label>
+    <input id="liveApiKey" class="txt" type="password" autocomplete="new-password" placeholder="实盘 Key 必须来自币安实盘账户">
+    <label for="liveApiSecret">实盘 API Secret</label>
+    <input id="liveApiSecret" class="txt" type="password" autocomplete="new-password" placeholder="留空则保留已保存的 Secret">
+    <p class="note">API 需具备合约读取与交易权限，不要授予提现权限。Key 只保存在服务器配置文件中，页面仅显示掩码。</p>
+    <div class="dlg-actions wrap"><button type="button" id="testDemoConnection" class="btn">测试 Demo</button><button type="button" id="testLiveConnection" class="btn">测试实盘</button></div>
+    <label class="check-row"><input type="checkbox" id="confirmLiveTrading"> 我确认切换实盘可能使用真实资金，并理解杠杆合约风险</label>
+    <p id="tradingMsg" class="msg" role="status"></p>
+    <div class="dlg-actions"><button type="button" id="tradingCancel" class="btn">取消</button><button type="submit" id="saveTradingConfig" class="btn primary">保存并应用</button></div>
+  </form>
+</dialog>
+
+<!-- ============ 弹窗：通用确认 ============ -->
+<dialog id="confirmDialog" class="dlg small-dlg">
+  <h2 id="confirmTitle">确认操作</h2>
+  <p id="confirmText"></p>
+  <div class="dlg-actions"><button type="button" id="confirmNo" class="btn">取消</button><button type="button" id="confirmYes" class="btn danger">确定</button></div>
+</dialog>
+
+<div id="toast" class="toast" role="status"></div>
+
+<script src="./app.js?v=cloud1225r1"></script>
+</body>
+</html>

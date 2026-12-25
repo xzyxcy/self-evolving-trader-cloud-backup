@@ -1,0 +1,16 @@
+{
+  "name": "自进化交易系统 · 移动版",
+  "short_name": "自进化交易",
+  "description": "连接部署在 NAS 或云服务器上的 Self-Evolving Trader 自进化交易系统",
+  "lang": "zh-CN",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#05070d",
+  "theme_color": "#070b16",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
