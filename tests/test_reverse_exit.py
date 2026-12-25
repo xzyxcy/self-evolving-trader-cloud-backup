@@ -11,6 +11,7 @@ from sim import engine as E, prompt as P
 from web import live, markets
 
 
+@patch.object(E.C, "ALLOW_REVERSE_EXIT", True)
 def replay(actions, bars, costs=None):
     decisions = iter(actions)
 

@@ -99,7 +99,7 @@ class EntryBarTests(unittest.TestCase):
 
     def test_intrabar_stop_trigger_side_target_precedes_opposite_close(self):
         runner = self.run_fill((98, 106, 94, 94))
-        self.assert_exit(runner, 0, 95, "止损", half_closed=True)
+        self.assert_exit(runner, .5, 100, "止损", half_closed=True)
 
     def test_intrabar_stop_trigger_side_proves_equal_targets(self):
         runner = self.run_fill((98, 105, 97, 99), same_target=True)
@@ -131,7 +131,23 @@ class EntryBarTests(unittest.TestCase):
 
     def test_ticks_prove_postfill_stop_after_tp1_before_tp2(self):
         runner = self.run_fill((98, 107, 94, 107), ticks=[98, 100, 105, 94, 107], use_ticks=True)
-        self.assert_exit(runner, 0, 95, "止损", half_closed=True)
+        self.assert_exit(runner, .5, 100, "止损", half_closed=True)
+
+    def test_tick_retrace_to_entry_before_second_target(self):
+        runner = self.run_fill((98, 107, 98, 107), ticks=[98, 100, 105, 100, 107], use_ticks=True)
+        self.assert_exit(runner, .5, 100, "止损", half_closed=True)
+
+    def test_existing_position_orders_ticks_from_first_target(self):
+        for side, sign in [('buy', 1), ('sell', -1)]:
+            for offsets, expected in [([0, 5, 0, 7], 0), ([0, 5, 7, 0], 7)]:
+                with self.subTest(side=side, offsets=offsets):
+                    prices = [100 + sign * n for n in offsets]
+                    pos = E.Position(side, 100, 100-sign*5, 100+sign*5, 100+sign*7)
+                    bar = dict(low=min(prices), high=max(prices), close=prices[-1])
+                    with patch.object(E.D, "ticks_in_bar", return_value=pd.DataFrame({"bid": prices})):
+                        done, price, _ = E._exit_hit(pos, bar, 1800)
+                    self.assertTrue(done)
+                    self.assertEqual(price, 100+sign*expected)
 
     def test_ticks_without_trigger_or_missing_cannot_order_ambiguous_stop(self):
         for ticks in ([98, 94, 99], None):

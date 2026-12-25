@@ -942,8 +942,9 @@ class LiveEngine:
         bar_t = int(df['time'].iloc[j])
         with self.lock:
             intrabar_fill = getattr(self, '_intrabar_fill', None)
-            already_filled = intrabar_fill is not None and intrabar_fill['time'] == bar_t
-            if already_filled:
+            has_window = intrabar_fill is not None and intrabar_fill['time'] == bar_t
+            already_filled = has_window and intrabar_fill.get('filled_here', True)
+            if has_window:
                 execution_bar = self._observe_window(intrabar_fill, df.iloc[j])
             else:
                 execution_bar = self._observe_after_order(df.iloc[j]) if self._order_window else None
@@ -1174,6 +1175,11 @@ class LiveEngine:
                 if r.done:
                     self._intrabar_fill = None
                     self._order_window = None
+                elif C.TP1_BREAKEVEN and not previous_half_closed and r.state.position.half_closed:
+                    # Only subsequent observations can hit the newly activated stop.
+                    self._intrabar_fill = dict(time=fm_t, baseline=dict(fm), bar=None,
+                                               filled_here=bool(ifill and ifill['time'] == fm_t
+                                                                and ifill.get('filled_here', True)))
                 self._save_active()
         if changed:
             if self._sync_demo_execution(

@@ -180,6 +180,10 @@ def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *,
     else:
         opposite = pos.sl if order.kind == "stop" else target
         needs_ticks = lo <= opposite if up else hi >= opposite
+    if C.TP1_BREAKEVEN and not pos.half_closed:
+        touches_first = hi >= pos.tp1 if buy else lo <= pos.tp1
+        touches_entry = lo <= pos.entry if buy else hi >= pos.entry
+        needs_ticks |= touches_first and touches_entry
     if needs_ticks and use_ticks and C.USE_TICK_FOR_SAME_BAR:
         seg = D.ticks_in_bar(bar_time)
         if seg is not None:
@@ -191,11 +195,17 @@ def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *,
             stops = prices <= pos.sl if buy else prices >= pos.sl
             # 缺失的 tick 不能把 K 线已证实的止损排到止盈之后。
             if not sl_certain or stops.any():
-                targets = prices >= target if buy else prices <= target
-                for price in prices[stops | targets]:
-                    result = at_price(price)
-                    if result[0]:
-                        return result
+                # Replay on a copy: incomplete ticks must not activate a stop
+                # before its time when we fall back to the OHLC evidence.
+                probe = deepcopy(pos)
+                for price in prices:
+                    done, px, outcome = _exit_hit(
+                        probe, {"low": price, "high": price}, bar_time,
+                        use_ticks=False, settled_at=settled_at)
+                    if done:
+                        if probe.half_closed and not pos.half_closed:
+                            _do_half_tp1(pos, bar_time=bar_time, settled_at=settled_at)
+                        return done, px, outcome
 
     if not at_open:
         # 先处理触发方向极值，再处理收盘；不假定另一侧极值在成交之后。
@@ -298,12 +308,26 @@ def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True,
             tp_px, tp_outcome = rev_target_px, "反向平仓"
 
     hit_tp = (hi >= tp_px) if buy else (lo <= tp_px)
-    if hit_sl and hit_tp:
-        if just_hit_tp1 and C.TP1_BREAKEVEN and "close" in bar:
-            # 本根同时到过 tp2 且收盘跌回保本位：若无 tick，保守按保本出局
-            first = _which_first(pos, bar_time, sl_px, tp_px) if use_ticks else "sl"
-        else:
-            first = _which_first(pos, bar_time, sl_px, tp_px) if use_ticks else "sl"
+    if just_hit_tp1 and C.TP1_BREAKEVEN:
+        # The new protective stop was inactive before the first target.
+        crosses_stop = lo <= sl_px if buy else hi >= sl_px
+        if crosses_stop and use_ticks and C.USE_TICK_FOR_SAME_BAR:
+            seg = D.ticks_in_bar(bar_time)
+            if seg is not None:
+                prices = seg["bid"].values
+                prices = prices[(lo <= prices) & (prices <= hi)]
+                hits = np.flatnonzero(prices >= pos.tp1 if buy else prices <= pos.tp1)
+                if len(hits):
+                    for price in prices[hits[0]:]:
+                        if (price <= sl_px if buy else price >= sl_px):
+                            return True, sl_px, sl_outcome
+                        if (price >= tp_px if buy else price <= tp_px):
+                            return True, tp_px, tp_outcome
+        # Without an observed sequence retain the close-based OHLC fallback.
+        if hit_sl:
+            return True, sl_px, sl_outcome
+    elif hit_sl and hit_tp:
+        first = _which_first(pos, bar_time, sl_px, tp_px) if use_ticks else "sl"
         if first == "sl":
             return True, sl_px, sl_outcome
         return True, tp_px, tp_outcome
@@ -662,7 +686,7 @@ class EpisodeRunner:
         # 盘中手动挂单的首根仅用挂单后观测到的行情撮合，AI 仍看完整收盘线。
         closed_bar = df.iloc[j]
         bar = closed_bar if execution_bar is None else execution_bar
-        rec_bar = closed_bar if already_filled else bar
+        rec_bar = closed_bar if already_filled or self.state.position is not None else bar
         self._bars.append({k: rec_bar[k] for k in ('time', 'open', 'high', 'low', 'close')})
         bar_time = int(bar["time"])
         if self.ep is None:         # 激活后的第一根：建局，画区间
@@ -737,6 +761,8 @@ class EpisodeRunner:
                 if fill_step is not None and st.position.half_closed:
                     fill_step["position"] = asdict(st.position)
                 return
+            # Matching may use a post-TP1 window; decisions still see the full candle.
+            bar = df.iloc[j]
 
         # 再判挂单是否成交；只用成交后可确认的走势推进当根出场。
         if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):

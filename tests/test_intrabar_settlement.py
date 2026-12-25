@@ -198,6 +198,25 @@ def test_intrabar_tp1_then_sl_same_forming_bar_preserves_order(env):
         assert '【模拟平仓提醒】' in sent[1]
 
 
+@pytest.mark.parametrize("close_first", [False, True])
+def test_pre_tp1_wick_cannot_trigger_new_breakeven_stop(env, close_first):
+    e, _, rows, _, decide = env
+    _open_position(e, rows, decide)
+    t = int(rows[-1]['time']) + 900
+    e.forming = make_bar(t, 100.8, 106, 99, 105.5)
+    e.price = 105.5
+    e._worker_step()
+    assert e.runner.state.position.half_closed and not e.runner.done
+    if close_first:
+        _close_bar(e, rows, 100.8, 106, 99, 105.5)
+    e._worker_step()
+    assert not e.runner.done
+    e.forming = make_bar(t + 900 if close_first else t, 105.5, 106, 99, 99.8)
+    e.price = 99.8
+    e._worker_step()
+    assert e.runner.done and e.runner.ep.result_R == pytest.approx(.5)
+
+
 @patch.object(C,"ALLOW_REVERSE_EXIT",True)
 def test_intrabar_reverse_exit_settles_immediately(env):
     e, boot, rows, state, decide = env

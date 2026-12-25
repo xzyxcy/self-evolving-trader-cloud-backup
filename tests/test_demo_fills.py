@@ -133,7 +133,7 @@ def test_receipt_to_history_api(tmp_path,monkeypatch):
     try:
         assert ex.place_order(newClientOrderId="set-close-123")==row
         d.tick()
-        result=TestClient(server.app).get('/api/trading/demo-fills').json()
+        result=TestClient(server.app,client=("127.0.0.1",50000)).get('/api/trading/demo-fills').json()
         assert len(result["fills"])==1 and result['fills'][0]['pnl']=='100'
         assert [m for m,p in calls]==['POST','GET','GET']
     finally:

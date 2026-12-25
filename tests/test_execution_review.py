@@ -37,15 +37,16 @@ def place():
 class ExecutionReviewTests(unittest.TestCase):
     def test_context_and_net_half_exit(self):
         ep = replay([place()], [(99, 106, 94, 94)], E.ExecutionCosts(2, 3, 4))
-        self.assertEqual(ep.gross_R, 0)
-        self.assertAlmostEqual(ep.cost_R, 200 * .0008 / 5)
-        self.assertEqual(ep.net_R, -ep.cost_R)
+        self.assertEqual(ep.gross_R, .5)
+        self.assertAlmostEqual(ep.cost_R, 202.5 * .0008 / 5)
+        self.assertEqual(ep.net_R, .5 - ep.cost_R)
         self.assertEqual(ep.result_R, ep.net_R)
         step = ep.steps[1]
         self.assertEqual(step['decision']['flow_effect'], 'confirm')
         self.assertEqual(step['decision']['market_context'], {'delta': 10})
         self.assertEqual(step['extra']['counterfactual']['delta_R'], ep.net_R)
 
+    @patch.object(E.C, "ALLOW_MODIFY", True)
     def test_stop_only_is_rejected_without_review(self):
         ep = replay([place(), E.BarDecision('modify', sl=96)],
                     [(99, 101, 98, 100), (100, 102, 99, 101), (101, 102, 95.5, 101)])
@@ -55,6 +56,7 @@ class ExecutionReviewTests(unittest.TestCase):
         self.assertFalse(step['extra']['applied'])
         self.assertNotIn('counterfactual', step['extra'])
 
+    @patch.object(E.C, "ALLOW_MODIFY", True)
     def test_modify_without_future_intervention(self):
         ep = replay([place(), E.BarDecision('modify', tp2=110)],
                     [(99, 101, 98, 100), (100, 102, 99, 101), (101, 102, 95.5, 96)])
@@ -64,16 +66,18 @@ class ExecutionReviewTests(unittest.TestCase):
         self.assertAlmostEqual(mod['hold_R'], -.8)  # 窗口末按收盘估值
         self.assertAlmostEqual(mod['delta_R'], 0)
 
+    @patch.object(E.C, "ALLOW_MODIFY", True)
     def test_modify_preserves_initial_risk_for_tp1(self):
         ep = replay([place(), E.BarDecision('modify', sl=96, tp1=107)],
                     [(99, 101, 98, 100), (100, 102, 99, 101), (101, 106, 99, 105),
                      (105, 105, 95.5, 99)])
         self.assertAlmostEqual(ep.gross_R, -.2)
-        self.assertAlmostEqual(ep.steps[1]['extra']['counterfactual']['action_R'], .4)
-        self.assertAlmostEqual(ep.steps[3]['extra']['counterfactual']['delta_R'], -.6)
+        self.assertAlmostEqual(ep.steps[1]['extra']['counterfactual']['action_R'], .5)
+        self.assertAlmostEqual(ep.steps[3]['extra']['counterfactual']['delta_R'], -.7)
         self.assertEqual(ep.steps[3]['extra']['counterfactual']['changes'], {'tp1': [105, 107]})
         self.assertEqual(ep.steps[3]['extra']['reaction']['next_close_change'], 4)
 
+    @patch.object(E.C, "ALLOW_MODIFY", True)
     def test_outward_only_for_both_sides(self):
         for side, sign in [('buy', 1), ('sell', -1)]:
             sl = 100 - sign*5
@@ -89,13 +93,14 @@ class ExecutionReviewTests(unittest.TestCase):
                 move(*targets)
                 self.assertEqual((p.tp1, p.tp2), expected)
 
+    @patch.object(E.C, "ALLOW_MODIFY", True)
     def test_only_tp2_can_move_after_half_exit(self):
         ep = replay([place(), E.BarDecision('modify', sl=100, tp1=106, tp2=110)],
-                    [(99, 101, 98, 100), (100, 106, 99, 105), (105, 108, 99, 107), (107, 111, 99, 110)])
+                    [(99, 101, 98, 100), (100, 106, 99, 105), (105, 108, 101, 107), (107, 111, 101, 110)])
         step = ep.steps[3]
         self.assertTrue(step['position']['half_closed'])
         self.assertEqual(step['position']['tp1'], 105)
-        self.assertEqual(step['position']['sl'], 95)
+        self.assertEqual(step['position']['sl'], 100)
         self.assertEqual(step['extra']['counterfactual']['changes'], {'tp2': [107, 110]})
         self.assertEqual(ep.gross_R, 1.5)
 
