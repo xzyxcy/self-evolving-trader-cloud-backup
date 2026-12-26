@@ -83,6 +83,27 @@ def synchronize(ex, owner, end):
         c.execute('INSERT OR REPLACE INTO coverage VALUES(?,?,?)',(owner,coverage,end))
 
 
+def current_realized(p, rows):
+    qty=number(p['quantity'])
+    side='BUY' if p['side']=='long' else 'SELL'
+    opened=reduced=value=profit=Decimal(0)
+    order=None
+    for row in rows:
+        if order is not None and row['order_id']!=order: break
+        n=number(row['qty'])
+        if row['kind']=='开仓' and row['side']==side:
+            order=row['order_id']
+            opened+=n
+            value+=n*number(row['price'])
+        elif order is None and row['kind']=='部分止盈' and row['side']!=side:
+            reduced+=n
+            profit+=number(row['pnl'])
+        else: break
+    if opened-reduced==qty and opened and abs(value/opened-number(p['entry']))<=Decimal('0.0000001'):
+        return float(profit)
+    return None
+
+
 def live_state(ex):
     account=ex.account()
     balance={field:float(number(account[field])) if account.get(field) not in ('',None) else None
@@ -170,6 +191,15 @@ def _refresh(config, owner, slot, fetch_income):
     try:
         ex=BinanceExecutor(config)
         data=live_state(ex)
+        try:
+            with demo_fills.db() as db:
+                for p in data['positions']:
+                    rows=db.execute("""SELECT order_id,kind,side,price,qty,pnl FROM fills
+                        WHERE owner=? AND symbol=? ORDER BY ts DESC,length(trade_id) DESC,trade_id DESC LIMIT 1000""",
+                        (demo_fills.owner_for(config.mode,config.api_key),p['symbol']))
+                    p['booked']=current_realized(p, rows)
+        except Exception:
+            log.warning("持仓减仓明细暂不可用")
         try:
             equity_history(owner, data)
         except sqlite3.Error:

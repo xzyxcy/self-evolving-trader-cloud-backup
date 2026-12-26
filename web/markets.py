@@ -6,6 +6,7 @@ import json
 import math
 import re
 import threading
+import time
 import zlib
 from pathlib import Path
 
@@ -18,7 +19,7 @@ _FIELDS = ('source', 'symbol', 'interval')
 _RULES = {'atr_mult': ('ATR_MULT', float, .1, 3.),
           'min_tp1_atr': ('MIN_TP1_ATR', float, 0., 10.),
           'cards_per_side': ('CARDS_PER_SIDE', int, 1, 60)}
-_SHARED = {'share_telemetry': 'share_telemetry', 'orderflow': 'orderflow_on', 'heat_ai': 'heat_ai_on',
+_SHARED = {**{k:k for k in live.SWITCHES}, "reverse_since":"reverse_since", 'share_telemetry': 'share_telemetry', 'orderflow': 'orderflow_on', 'heat_ai': 'heat_ai_on',
            'feishu_webhook_url': 'feishu_webhook_url'}
 
 
@@ -52,7 +53,7 @@ def _globals(data):
         except (ValueError, TypeError, OverflowError):
             raise ValueError(f'参数错误：{key}') from None
         values[key] = max(low, min(high, value))
-    for key in ('orderflow', 'heat_ai'):
+    for key in ('orderflow', 'heat_ai', *live.SWITCHES):
         if not isinstance(data.get(key, True), bool):
             raise ValueError(f'参数错误：{key}')
         values[key] = data.get(key, True)
@@ -63,6 +64,7 @@ def _globals(data):
     if not isinstance(url, str) or (url.strip() and not live._FEISHU_URL.fullmatch(url.strip())):
         raise ValueError('请填写飞书自定义机器人的 HTTPS Webhook URL')
     values['feishu_webhook_url'] = url.strip()
+    values["reverse_since"]=float(data.get("reverse_since",0))
     return values
 
 
@@ -292,6 +294,8 @@ class MarketManager:
             if mid not in self.engines or len(self.engines) == 1:
                 return self.list_markets(ok=False, error='市场不存在或只剩最后一个市场')
             target = self.engines[mid]
+            if live.demo_reverse.busy(target):
+                return self.list_markets(ok=False,error="当前有反向委托正在处理")
             state = target.state()
             if state.get('position') or target.trading_status().get('quantity'):
                 return self.list_markets(ok=False, error='该市场有交易账户持仓，请先平仓并确认同步后再移除')
@@ -317,6 +321,8 @@ class MarketManager:
                 if body.get('mode') == 'live' and body.get('confirm_live') is not True:
                     raise ValueError('切换实盘需要明确确认风险')
                 for engine in self.engines.values():
+                    if live.demo_reverse.busy(engine):
+                        raise ValueError("当前有反向委托正在处理")
                     state = engine.state()
                     adapter = engine.execution_adapter
                     if state.get('position') or state.get('pending') or adapter.quantity:
@@ -388,7 +394,11 @@ class MarketManager:
             if switch_only:
                 body = {k: body[k] for k in _FIELDS if k in body}
             try:
+                if "reverse_since" in body:
+                    raise ValueError("开关生效时间由服务器确定")
                 shared = _globals({**self.shared, **body})
+                if shared["reverse_close"]!=self.shared["reverse_close"]:
+                    shared["reverse_since"]=time.time()
                 if any(k in body for k in _FIELDS):
                     src, sym, iv = _target(e)
                     target = body.get('source', src)

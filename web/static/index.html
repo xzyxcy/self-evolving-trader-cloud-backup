@@ -12,6 +12,7 @@
   <script src="/static/vendor/lightweight-charts.js"></script>
   <link rel="stylesheet" href="/static/mobile.css?v=2" />
   <link rel="stylesheet" href="/static/assets.css?v=equity1">
+  <link rel="stylesheet" href="/static/chart-panes.css?v=panes1226a">
 </head>
 <body>
   <div class="bg-layers" aria-hidden="true">
@@ -152,15 +153,32 @@
         <div class="panel chart-panel h1-panel" id="h1Panel">
           <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
           <div class="panel-head">
-            <div class="ph-title"><span class="ph-tag ph-tag-2" id="highTag">H1</span><span id="h1Title">成交量</span></div>
+            <div class="ph-title"><span class="ph-tag ph-tag-2" id="highTag">1H</span>副图</div>
+            <span class="avg-key">EMA20 <b id="h1Average"></b></span><span id="h1Status">等待行情</span>
             <div class="ph-actions">
-              <button class="icon-btn icon-only" id="h1Btn" title="折叠 / 展开 H1">
+              <button type="button" class="icon-btn icon-only" id="h1Btn" aria-controls="h1Chart" aria-expanded="true" aria-label="折叠或展开大周期 K 线" title="折叠或展开大周期 K 线">
                 <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
               </button>
             </div>
           </div>
           <div class="chart-box">
-            <div class="chart" id="h1Chart"></div>
+            <div class="chart" id="h1Chart" role="img" aria-label="大周期 K 线"></div>
+          </div>
+        </div>
+
+        <div class="panel chart-panel h1-panel" id="volumePanel">
+          <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+          <div class="panel-head">
+            <div class="ph-title"><span class="ph-tag ph-tag-2" id="volumeTag">15M</span><span id="volumeTitle">成交量</span></div>
+
+            <div class="ph-actions">
+              <button type="button" class="icon-btn icon-only" id="volumeBtn" aria-controls="volumeChart" aria-expanded="true" aria-label="折叠或展开成交量" title="折叠或展开成交量">
+                <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="chart-box">
+            <div class="chart" id="volumeChart" role="img" aria-label="成交量"></div>
           </div>
         </div>
 
@@ -189,6 +207,7 @@
         </nav>
         <div class="tab-body">
           <div class="tab-page active" id="tab-decision">
+            <section id="authorComparison" class="card" hidden></section>
             <div id="decCards"></div>
             <section class="stream-box" id="streamBox">
               <div class="stream-head">
@@ -292,7 +311,9 @@
   </dialog>
   <div class="toast" id="toast"></div>
 
-  <script src="/static/app.js?v=cloud1225r1"></script>
+  <script src="/static/chart-panes.js?v=panes1226a"></script>
+  <script src="/static/comparison.js?v=stability1226a"></script>
+<script src="/static/app.js?v=stability1226a"></script>
   <script src="/static/mobile-ui.js?v=1"></script>
   <dialog class="assist-dialog asset-detail" id="assetDialog" aria-labelledby="assetTitle">
     <div class="asset-head"><h2 id="assetTitle">账户与品种分析</h2><button type="button" class="icon-btn asset-close">关闭</button></div>
@@ -300,6 +321,6 @@
       <select class="sel" name="period" aria-label="收益时段"><option value="month">本月</option><option value="year">本年</option></select></div>
     <div class="asset-body"></div>
   </dialog>
-  <script src="/static/assets.js?v=pnl-fast1"></script>
+  <script src="/static/assets.js?v=stability1226a"></script>
 </body>
 </html>

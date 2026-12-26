@@ -76,6 +76,15 @@ class Position:
     half_closed: bool = False   # tp1 是否已平掉一半
     realized_R: float = 0.0     # 已平部分贡献的 R（半仓口径）
     initial_risk: float = 0.0   # 入场风险，延伸目标不改变 R 的分母
+    plan_entry: float = 0.0
+    venue_qty: float = 0.0
+    partial_price: float = 0.0
+    exit_fraction: float = 0.0
+    venue_review: str = ""
+    venue_sl: float = 0.0
+    reviewed_basis: bool = False
+    entry_kind: str = ""
+    waiting_receipt: dict | None = None
     tp1_t: int | None = None          # TP1 平半仓所在 K 线开盘时间戳
     tp1_settled_at: int | None = None # 盘中实时触发 TP1 平半仓的时间戳
 
@@ -123,8 +132,8 @@ class ExecutionCosts:
     def cost_R(self, pos: Position, exit_px: float, risk: float) -> float:
         if risk <= 0:
             return 0.0
-        ratio = C.TP1_CLOSE_RATIO
-        avg_exit = (ratio * pos.tp1 + (1.0 - ratio) * exit_px) if pos.half_closed else exit_px
+        ratio = pos.exit_fraction or C.TP1_CLOSE_RATIO
+        avg_exit = (ratio * (pos.partial_price or pos.tp1) + (1.0 - ratio) * exit_px) if pos.half_closed else exit_px
         rate = (self.spread / 2 + self.slippage + self.commission) / 10000
         return (pos.entry + avg_exit) * rate / risk
 
@@ -250,9 +259,15 @@ def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True,
             rev_target_px = rev_px
 
     # 未平半仓前：可能本根同时碰保护侧（止损/反向突破平仓）和目标侧（TP1/反向限价平仓）
+    def stop_hit():
+        mark=bar.get("venue_mark")
+        if mark is not None and sl_outcome=="止损":
+            return mark<=sl_px if buy else mark>=sl_px
+        return lo<=sl_px if buy else hi>=sl_px
+
     just_hit_tp1 = False
     if not pos.half_closed:
-        hit_sl = (lo <= sl_px) if buy else (hi >= sl_px)
+        hit_sl = stop_hit()
         rev_before_tp1 = (
             rev_target_px is not None
             and ((rev_target_px <= pos.tp1) if buy else (rev_target_px >= pos.tp1))
@@ -295,9 +310,9 @@ def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True,
             cl = float(bar["close"])
             hit_sl = (cl <= sl_px) if buy else (cl >= sl_px)
         else:
-            hit_sl = (lo <= sl_px) if buy else (hi >= sl_px)
+            hit_sl = stop_hit()
     else:
-        hit_sl = (lo <= sl_px) if buy else (hi >= sl_px)
+        hit_sl = stop_hit()
     if pos.tp2 == pos.tp1:
         # tp2 等于 tp1：剩余仓位也在 tp1 出，本根若已到 tp1 直接全平
         return True, pos.tp2, "止盈"
@@ -411,6 +426,8 @@ class EpisodeRunner:
         self._bars = []
         self.decider = decider
         self.use_ticks = use_ticks
+        self.entry_guard = None
+        self.await_exchange = None
         self.episode_id = episode_id
         self.ep: Episode | None = None
         self.done = False
@@ -571,12 +588,14 @@ class EpisodeRunner:
             return False
         o = st.pending
         st.risk = abs(o.entry - o.sl)
-        st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk)
+        st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk, entry_kind=o.kind)
         st.pending = None
         now_ts = int(_time.time())
         fill = _snap(j, bar, st, BarDecision("filled"),
                      extra={"filled_at": o.entry, "intrabar": True, "settled_at": now_ts})
         self.ep.steps.append(fill)
+        if self.await_exchange and self.await_exchange():
+            return True
         done, exit_px, outcome = _entry_bar_exit(
             st.position, o, bar, int(bar["time"]), use_ticks=False, settled_at=now_ts
         )
@@ -768,10 +787,12 @@ class EpisodeRunner:
         if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):
             o = st.pending
             st.risk = abs(o.entry - o.sl)
-            st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk)
+            st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk, entry_kind=o.kind)
             st.pending = None
             fill = _snap(j, bar, st, BarDecision("filled"), extra={"filled_at": o.entry})
             self.ep.steps.append(fill)
+            if self.await_exchange and self.await_exchange():
+                return
             done, exit_px, outcome = _entry_bar_exit(st.position, o, bar, bar_time,
                                                      use_ticks=self.use_ticks)
             if done:
@@ -828,7 +849,7 @@ class EpisodeRunner:
         st = self.state
         before = deepcopy(st)
         bar_atr = float(bar["atr"]) if ("atr" in bar and pd.notna(bar["atr"])) else float(self.atr or 0.0)
-        _apply_decision(dec, st, atr=bar_atr, bar_index=int(j))
+        _apply_decision(dec, st, atr=bar_atr, bar_index=int(j), entry_guard=self.entry_guard)
         if st.pending is not None and st.pending.placed_bar == j and st.pending.placed_time is None:
             st.pending.placed_time = int(bar['time'])
         # 更新显示和后续持仓分析的触发区间，不动已有挂单/持仓。
@@ -918,7 +939,7 @@ def _rezone(df, decider, j, prev_atr):
 
 
 def _apply_decision(dec: BarDecision, state: EpisodeState, *,
-                    atr: float = 0.0, bar_index: int | None = None):
+                    atr: float = 0.0, bar_index: int | None = None, entry_guard=None):
     from . import rules
     a = dec.action
     if a in ("place_stop", "place_limit") and state.position is None:
@@ -930,6 +951,12 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *,
         except rules.RuleError as exc:
             dec.reason = f"[规则拒单] {exc}。" + dec.reason
             return  # 非法下单 -> 当作不动
+        error = entry_guard(dec.entry, sl) if entry_guard else ""
+        if error:
+            dec.reason = f"[入场风控] 入场 {dec.entry:g}、止损 {sl:g}：{error}。" + dec.reason
+            dec.action, dec.side = "hold", ""
+            dec.entry = dec.sl = dec.tp1 = dec.tp2 = 0.0
+            return
         dec.sl, dec.tp1, dec.tp2 = sl, tp1, tp2  # 回写，便于落盘记录修正后的值
         kind = "stop" if a == "place_stop" else "limit"
         state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2, placed_bar=bar_index)
@@ -1005,7 +1032,7 @@ def _final_R(pos: Position, exit_px: float, risk: float, outcome: str) -> float:
 
     if not pos.half_closed:
         return leg_R(exit_px)
-    rem = 1.0 - C.TP1_CLOSE_RATIO
+    rem = 1.0 - (pos.exit_fraction or C.TP1_CLOSE_RATIO)
     return pos.realized_R + rem * leg_R(exit_px)
 
 

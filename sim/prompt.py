@@ -405,7 +405,7 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         facts_text: str = "", memory_text: str = "",
                         h1_df: pd.DataFrame | None = None,
                         ltf_df: pd.DataFrame | None = None,
-                        anchored: bool = False) -> tuple[str, str]:
+                        anchored: bool = False, reverse_demo: bool = False) -> tuple[str, str]:
     """构建收盘决策提示词（KV-Cache 前缀最大化布局）：
     1) system = 静态全量 seed（跨 plan/decide/全周期 100% 共享） + 跨周期不变的决策纪律；
     2) user 严格按“慢变→快变”排布：经验卡(粘滞固定) → 大周期 K 线(追加式) → 当前周期 K 线(追加式)
@@ -414,7 +414,16 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     min_sl_atr = C.min_sl_atr_for(base)
     max_pending = C.max_pending_bars_for(base)
     pending_cap = max_pending if max_pending > 0 else C.MAX_BARS
-    system = shared_seed_prefix() + "\n\n" + _decide_system_body()
+    body = _decide_system_body()
+    if reverse_demo:
+        head, delim, rest = body.partition("持仓期管理纪律（")
+        _, end, tail = rest.partition("开仓规则（")
+        if not delim or not end:
+            raise ValueError("缺少持仓纪律段")
+        body = head + ("当前为币安 Demo 反向策略。只有出现明确反向机会才返回 place_limit 或 place_stop，"
+                       "填写相反 side、entry、sl、tp1、tp2。系统立即平原仓，确认空仓且新单通过风控才挂反向单。"
+                       "其余情况返回 hold，沿用保护止损和分批止盈，不得主动改单或直接调用平仓。\n\n") + end + tail
+    system = shared_seed_prefix() + "\n\n" + body
 
     parts = []
     # ---- 慢变前缀层（缓存命中核心）----
@@ -474,8 +483,8 @@ def state_to_text(state) -> str:
     if state.position is not None:
         p = state.position
         if not C.ALLOW_MODIFY and not C.ALLOW_REVERSE_EXIT:
-            note = "(TP1已部分止盈，剩仓止损已移至保本，由止盈止损自动执行)" if (p.half_closed and C.TP1_BREAKEVEN) else (
-                "(TP1已部分止盈，由止盈止损自动执行)" if p.half_closed else "(持仓由TP1/TP2/SL自动执行，默认不改单、不挂反向平仓单)"
+            note = "(TP1已减仓，剩仓止损已移至保本，由止盈止损自动执行)" if (p.half_closed and C.TP1_BREAKEVEN) else (
+                "(TP1已减仓，由止盈止损自动执行)" if p.half_closed else "(持仓由TP1/TP2/SL自动执行，按本次持仓纪律处理)"
             )
         else:
             if p.half_closed:

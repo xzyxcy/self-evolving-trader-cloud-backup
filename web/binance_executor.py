@@ -26,6 +26,10 @@ import httpx
 from . import trading_config, demo_fills
 
 
+class UnfilledLimit(Exception):
+    """Confirmed terminal FOK without a fill or an open position."""
+
+
 class BinanceAPIError(RuntimeError):
     """币安接口返回错误。"""
 
@@ -99,6 +103,16 @@ class ExecutorConfig:
             max_total_position_pct=number("BINANCE_MAX_TOTAL_POSITION_PCT", 0.70),
             recv_window=5000,
         )
+
+    def stop_distance_error(self, entry: float, stop: float, *, atr: float | None = None) -> str:
+        distance = abs(entry - stop)
+        if not (entry > 0 and stop > 0 and distance > 0):
+            return "止损距离无效"
+        minimum = max(entry * self.min_stop_distance_pct, 1.5 * float(atr or 0))
+        if distance < minimum:
+            return (f"止损距离过近（{distance/entry:.2%} < {minimum/entry:.2%}），"
+                    "拒绝因过近止损放大仓位")
+        return ""
 
     def validate(self) -> None:
         if self.mode not in {"signal", "paper", "demo", "live"}:
@@ -179,7 +193,7 @@ class BinanceExecutor:
             data = response.json()
         except ValueError as exc:
             raise BinanceAPIError(f"币安 {self.environment_label} 返回非 JSON：HTTP {response.status_code}") from exc
-        if response.status_code >= 400 or (isinstance(data, dict) and data.get("code") not in (None, 200, 201)):
+        if response.status_code >= 400 or (isinstance(data, dict) and data.get("code") not in (None, 200, 201, "200", "201")):
             code = data.get("code") if isinstance(data, dict) else response.status_code
             msg = data.get("msg") if isinstance(data, dict) else response.text[:200]
             raise BinanceAPIError(f"币安 {self.environment_label} 拒绝请求：{code} {msg}")
@@ -232,16 +246,10 @@ class BinanceExecutor:
                           atr: float | None = None) -> str:
         entry = float(entry)
         stop = float(stop)
+        error = self.config.stop_distance_error(entry, stop, atr=atr)
+        if error:
+            raise RiskBlocked(error)
         distance = abs(entry - stop)
-        if distance <= 0:
-            raise RiskBlocked("止损距离无效")
-        min_distance = max(entry * self.config.min_stop_distance_pct,
-                           1.5 * float(atr) if atr else 0.0)
-        if distance < min_distance:
-            raise RiskBlocked(
-                f"止损距离过近（{distance / entry * 100:.2f}% < {min_distance / entry * 100:.2f}%），"
-                "拒绝因过近止损放大仓位"
-            )
         risk_amount = max(0.0, equity) * self.config.risk_per_trade
         by_risk = risk_amount / distance
         by_cap = self._effective_position_cap(equity) / entry
@@ -381,13 +389,32 @@ class BinanceExecutor:
 
         if any(row.get("symbol") == self.symbol for row in rows):
             raise RiskBlocked(f"{self.environment_label} 账户该品种已有持仓，拒绝重复开仓")
-        if len(rows) >= self.config.max_open_positions:
+        # Native Demo reverse entries reserve exposure until confirmed by the
+        # account. Include them when other markets run normal entry checks.
+        reserved_count = 0
+        reserved_notional = 0.
+        if self.config.mode == "demo":
+            from pathlib import Path
+            import json
+            owner = demo_fills.owner_for("demo", self.config.api_key)
+            held = {r["symbol"] for r in rows}
+            for pending in (Path(__file__).resolve().parents[1]/"episodes_live").glob(".*.reversal"):
+                try:
+                    journal = json.loads(pending.read_text())
+                except FileNotFoundError:
+                    continue
+                if journal["owner"]==owner and journal["stage"]=="entry_sent" and journal["symbol"] not in held:
+                    if journal["symbol"]==self.symbol:
+                        raise RiskBlocked("该品种已挂交易所反向委托")
+                    reserved_count += 1
+                    reserved_notional += float(journal["qty"])*float(journal["entry"])
+        if len(rows)+reserved_count >= self.config.max_open_positions:
             raise RiskBlocked(f"已达到 {self.environment_label} 账户同时持仓上限")
         used = sum(abs(float(row.get("positionAmt", 0))) * float(row.get("markPrice", 0)) for row in rows)
         position_cap = self._effective_position_cap(equity)
         total_cap = self._effective_total_cap(equity)
         planned = float(planned_notional) if planned_notional is not None else position_cap
-        if used + planned > total_cap:
+        if used + reserved_notional + planned > total_cap:
             raise RiskBlocked(
                 f"将达到 {self.environment_label} 账户总名义仓位上限"
                 f"（{used:.2f} + {planned:.2f} > {total_cap:.2f} USDT）"
@@ -617,10 +644,11 @@ class ExecutionAdapter:
         raise RiskBlocked(f'{self.environment_label} 已提交开仓，但持仓或止损未确认，已暂停以便核对')
 
 
-    def _market_fill(self, client_id, **params):
+    def _market_fill(self, client_id, *, limit=None, **params):
         ex = self._require()
         try:
-            reply = ex.place_order(type='MARKET', newClientOrderId=client_id, **params)
+            request = {"type":"MARKET"} if limit is None else {"type":"LIMIT","price":limit,"timeInForce":"FOK"}
+            reply = ex.place_order(**request, newClientOrderId=client_id, **params)
         except BinanceAPIError as exc:
             if '网络请求失败' not in str(exc) and '非 JSON' not in str(exc):
                 raise
@@ -628,12 +656,19 @@ class ExecutionAdapter:
         if reply.get('status') != 'FILLED':
             reply = ex.query_order(client_id)
             demo_fills.submitted(self.config, {"symbol": ex.symbol, "newClientOrderId": client_id}, reply)
+        if (reply.get("clientOrderId",client_id)!=client_id or reply.get("symbol",ex.symbol)!=ex.symbol
+                or reply.get("side",params["side"])!=params["side"]):
+            raise RiskBlocked("成交回执与本次委托不匹配，停止自动处理")
+        if (limit is not None and reply.get("status") in ("EXPIRED","CANCELED","EXPIRED_IN_MATCH")
+                and reply.get("clientOrderId")==client_id and Decimal(str(reply.get("executedQty","-1")))==0
+                and (params.get("reduceOnly")=="true" or not ex.position_amount())):
+            raise UnfilledLimit("限价未能立即全部成交，已撤销，不追市价")
         if (reply.get('status') != 'FILLED'
                 or Decimal(str(reply.get('executedQty', 0))) != Decimal(params['quantity'])):
-            raise RiskBlocked('市价单未确认全部成交，暂停核对订单')
-        return reply
+            raise RiskBlocked('委托未确认全部成交，暂停核对订单')
+        return dict(reply,clientOrderId=client_id,side=params["side"],symbol=ex.symbol)
 
-    def open_position(self, position: dict, episode_id: str) -> None:
+    def open_position(self, position: dict, episode_id: str) -> dict | None:
         if not self.trade_allowed:
             raise RiskBlocked("当前未使用对应的币安永续行情，禁止开立新仓")
         ex = self._require()
@@ -646,12 +681,22 @@ class ExecutionAdapter:
                 self.daily_realized_pnl = checks["daily_realized_pnl"]
             entry = float(position["entry"])
             stop = float(position["sl"])
+            limit = None
+            if self.config.mode == "demo" and position.get("entry_kind")=="limit":
+                from decimal import ROUND_UP
+                tick = Decimal(ex._filters()["PRICE_FILTER"]["tickSize"])
+                mode = ROUND_DOWN if position["side"]=="buy" else ROUND_UP
+                px = (Decimal(str(entry))/tick).to_integral_value(rounding=mode)*tick
+                limit = format(px,"f")
+                entry = float(px)
+                if (entry-stop)*(1 if position["side"]=="buy" else -1)<=0:
+                    raise UnfilledLimit("按最小变动价取整后止损不再有效，已放弃入场")
             atr = position.get("atr")
             quantity = (ex.quantity_for_risk(entry, stop, checks["equity"], atr=atr)
                         if atr is not None else ex.quantity_for_risk(entry, stop, checks["equity"]))
             ex.set_leverage()
             tag = self._tag(episode_id)
-            result = self._market_fill(f'set-open-{tag}', quantity=quantity,
+            result = self._market_fill(f'set-open-{tag}', limit=limit, quantity=quantity,
                                        side='BUY' if position['side'] == 'buy' else 'SELL')
             with self._lock:
                 self.quantity = quantity
@@ -664,23 +709,45 @@ class ExecutionAdapter:
             except Exception as exc:
                 with self._lock:
                     self.position_error = str(exc)
+            return result
         except Exception as exc:
             self._record(f"{self.environment_label} 开仓失败", str(exc))
             raise
 
-    def partial_close(self, position: dict) -> None:
+    def partial_close(self, position: dict) -> dict | None:
         ex = self._require()
         try:
             row = self._demo_position(position['side'])
             if row is None:
                 raise RiskBlocked('止盈前未确认持仓')
             amount = abs(Decimal(row['positionAmt']))
+            limit=None
+            if position.get("venue_qty"):
+                from .fill_basis import book
+                basis = Decimal(str(row.get("entryPrice") or 0))
+                if basis<=0 or abs(basis-Decimal(str(position["entry"])))>max(Decimal("1e-7"),basis*Decimal("1e-8")):
+                    raise RiskBlocked("减仓前交易所均价不一致，保留保护单")
+                px = Decimal(str(book(ex,position["side"])))
+                sign=1 if position["side"]=="buy" else -1
+                if self.config.mode=="demo":
+                    from decimal import ROUND_UP
+                    tick=Decimal(ex._filters()["PRICE_FILTER"]["tickSize"])
+                    rounding=ROUND_UP if sign==1 else ROUND_DOWN
+                    target=(Decimal(str(position["tp1"]))/tick).to_integral_value(rounding=rounding)*tick
+                    if (target-basis)*sign<=0:
+                        raise RiskBlocked("第一目标已不在盈利方向，保留保护单")
+                    if (px-target)*sign<0:
+                        raise UnfilledLimit("可成交价已回撤，继续等待减仓目标")
+                    limit=format(target,"f")
+                elif (px-basis)*sign<=0:
+                    raise RiskBlocked("可成交价格已回到亏损区间，保留原仓与保护单")
             quantity = ex.floor_quantity(float(amount / 2))
             if not 0 < Decimal(quantity) < amount:
                 raise RiskBlocked('无法按最小交易单位减半')
-            self._market_fill(f'set-tp1-{int(time.time() * 1000)}', quantity=quantity,
+            result = self._market_fill(f'set-tp1-{int(time.time() * 1000)}', limit=limit, quantity=quantity,
                               side='SELL' if position['side'] == 'buy' else 'BUY', reduceOnly='true')
-            self._record(f"{self.environment_label} TP1 平半仓 {quantity}")
+            self._record(f"{self.environment_label} 已减仓 {quantity}")
+            return result
         except Exception as exc:
             self._record(f"{self.environment_label} 半仓止盈失败", str(exc))
             raise
@@ -694,16 +761,25 @@ class ExecutionAdapter:
             return float(row["entryPrice"])
         return float(price)
 
+    def _venue_stop(self, position):
+        from decimal import ROUND_DOWN, ROUND_UP
+        price=self._protection_price(position)
+        if not (position.get("half_closed") and position["sl"]==position["entry"]):
+            return price
+        tick=Decimal(self._require()._filters()["PRICE_FILTER"]["tickSize"])
+        direction=ROUND_UP if position["side"]=="buy" else ROUND_DOWN
+        return float((Decimal(str(price))/tick).to_integral_value(rounding=direction)*tick)
+
     def update_stop(self, position: dict, episode_id: str) -> None:
         ex = self._require()
         try:
             self._side = position["side"]
-            self._demo_stop(self._protection_price(position), self._tag(episode_id))
+            self._demo_stop(self._venue_stop(position), self._tag(episode_id))
         except Exception as exc:
             self._record(f"{self.environment_label} 更新止损失败", str(exc))
             raise
 
-    def close_position(self, position: dict | None = None) -> None:
+    def close_position(self, position: dict | None = None) -> dict | None:
         ex = self._require()
         try:
             rows = [r for r in ex.positions() if Decimal(r['positionAmt'])]
@@ -713,7 +789,7 @@ class ExecutionAdapter:
                 if len(rows) != 1 or rows[0].get('positionSide') != 'BOTH' or (position and position['side'] != side):
                     raise RiskBlocked('平仓方向或持仓模式不一致')
                 quantity = format(abs(qty), 'f')
-                self._market_fill(f'set-close-{int(time.time() * 1000)}', quantity=quantity,
+                result=self._market_fill(f'set-close-{int(time.time() * 1000)}', quantity=quantity,
                                   side='SELL' if qty > 0 else 'BUY', reduceOnly='true')
             else:
                 quantity = '0'
@@ -729,6 +805,7 @@ class ExecutionAdapter:
             self.quantity = ""
             self.exchange_position = None
             self._record(f"{self.environment_label} 平仓 {quantity}")
+            return result if rows else None
         except Exception as exc:
             self._record(f"{self.environment_label} 平仓失败", str(exc))
             raise
@@ -739,19 +816,24 @@ class ExecutionAdapter:
             return
         try:
             with _ACCOUNT_LOCK:
+                receipts = {}
                 self._episode_tag = self._tag(episode_id)
                 if previous_position is None and position is not None:
-                    self.open_position(position, episode_id)
+                    receipts["open"]=self.open_position(position, episode_id)
                 elif previous_position is not None and position is not None:
                     if position.get("half_closed") and not previous_position.get("half_closed"):
                         self.tp1_confirmed = False
-                        self.partial_close(position)
+                        receipts["partial"]=self.partial_close(position)
                         self.tp1_confirmed = True
                     if not done and float(position.get("sl") or 0) != float(previous_position.get("sl") or 0):
-                        self.update_stop(position, episode_id)
+                        if self.config.mode=="demo" and position.get("venue_qty") and receipts.get("partial"):
+                            receipts["venue_sl"]=previous_position.get("venue_sl") or previous_position["sl"]
+                        else:
+                            self.update_stop(position, episode_id)
                 if done and not previous_done and position is not None:
-                    self.close_position(position)
+                    receipts["close"]=self.close_position(position)
             self._record(self.last_action if self.last_action != "未执行" else f"{self.environment_label} 状态已同步")
+            return receipts
         except Exception as exc:
             self._record(f"{self.environment_label} 执行异常，已暂停新交易", str(exc))
             raise
@@ -807,7 +889,7 @@ class ExecutionAdapter:
                 except Exception as exc:
                     self.position_error = str(exc)
                 self._episode_tag = self._tag(episode_id)
-                self._demo_stop(self._protection_price(position), self._episode_tag, restore=True)
+                self._demo_stop(position.get("venue_sl") or self._venue_stop(position), self._episode_tag, restore=True)
             self._record(f"{self.environment_label} 重启对账完成")
         except Exception as exc:
             self._record(f"{self.environment_label} 重启对账失败", str(exc))

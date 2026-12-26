@@ -37,9 +37,23 @@ def verify(ex, adapter, runner):
     require(len(rows) == 1 and rows[0].get("positionSide") == "BOTH", bad)
     amount = Decimal(rows[0]["positionAmt"])
     require((amount > 0) == (side == "BUY"), bad)
-    opening = ex.query_order("set-open-" + tag)
-    require(opening["status"] == "FILLED" and opening["side"] == side
-            and opening["symbol"] == ex.symbol and opening["clientOrderId"] == "set-open-" + tag, bad)
+    marker = next((s["extra"] for s in getattr(getattr(runner,"ep",None),"steps",[])
+                   if (s.get("extra") or {}).get("venue_order_id")), None)
+    cid = "set-open-" + tag
+    if marker and marker["venue_kind"] == "stop":
+        parent = ex._request("GET","/fapi/v1/algoOrder",{"clientAlgoId":cid},signed=True)
+        require(parent.get("symbol")==ex.symbol and parent.get("clientAlgoId")==cid
+                and str(parent.get("actualOrderId"))==marker["venue_order_id"],bad)
+        opening = ex._request("GET","/fapi/v1/order",{"symbol":ex.symbol,"orderId":marker["venue_order_id"]},signed=True)
+    else:
+        opening = ex.query_order(cid)
+        require(opening["clientOrderId"]==cid,bad)
+    require(opening["side"]==side and opening["symbol"]==ex.symbol,bad)
+    if marker:
+        require(str(opening["orderId"])==marker["venue_order_id"] and Decimal(opening["executedQty"])>0
+                and opening["status"] in ("FILLED","CANCELED","EXPIRED","EXPIRED_IN_MATCH"),bad)
+    else:
+        require(opening["status"]=="FILLED",bad)
     fills = ex._request("GET", "/fapi/v1/userTrades",
                         {"symbol":ex.symbol, "limit":1000}, signed=True)
     fills = sorted(fills, key=lambda t:int(t["id"]))
@@ -198,6 +212,8 @@ def rotate(manager, engine, body, token=None, live_ack=False):
                 lock(e.lock)
             old = cfg.load()
             require(old.get(mode) != body[mode] or old["mode"] != mode, "与当前密钥相同，未执行平仓或变更")
+            from . import demo_reverse
+            require(not any(demo_reverse.busy(e) for e in engines.values()), "反向委托正在处理中，请稍后更换密钥")
             items = plan(engines,old,target,mode)
             preview = challenge(body,old,items,token,live_ack)
             if preview:
@@ -233,4 +249,3 @@ def rotate(manager, engine, body, token=None, live_ack=False):
         if started:
             return {"ok":False,"error":"操作未完成，可能部分成交。请核对原账户成交、保护单及策略状态，勿重复提交。"}
         return {"ok":False,"error":str(exc) if isinstance(exc,Blocked) else "密钥验证或账户核对失败，未执行平仓，请检查权限及连接"}
-

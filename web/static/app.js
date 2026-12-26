@@ -55,92 +55,32 @@
                                    lastValueVisible: false, crosshairMarkerVisible: false });
   const h1 = makeChart($("h1Chart"), { timeScale: { borderColor: "rgba(120,190,235,0.14)", rightOffset: 8,
                        barSpacing: 6, timeVisible: true, tickMarkFormatter: t => hm(t) } });
+  const volumeChart = makeChart($("volumeChart"));
   const compactCharts = window.matchMedia('(max-width: 900px)');
   function updateChartText() {
     const layout = compactCharts.matches
       ? { fontSize: 13, textColor: '#a5b5c9' }
       : { fontSize: 11, textColor: '#7a8a9e' };
-    m15.applyOptions({ layout });
-    h1.applyOptions({ layout });
+    for (const c of [m15,h1,volumeChart]) c.applyOptions({layout,rightPriceScale:{minimumWidth:compactCharts.matches?80:76}});
   }
   compactCharts.addEventListener('change', updateChartText);
   updateChartText();
-  const h1c = h1.addCandlestickSeries(candleOpts);
-  const h1e = h1.addLineSeries({ color: C.ema, lineWidth: 2, priceLineVisible: false,
-                                 lastValueVisible: false, crosshairMarkerVisible: false });
-
-  // 副图：成交量柱（主周期每根的成交量，涨绿跌红）+ 蓝色 CVD 累计主动净量曲线。和大周期二选一，默认成交量。
-  const h1v = h1.addHistogramSeries({ priceFormat: { type: "volume" }, priceLineVisible: false,
-                                      lastValueVisible: false });
-  const h1cvd = h1.addLineSeries({ priceScaleId: "cvd", color: "#38bdf8", lineWidth: 2,
-                                   priceLineVisible: false, lastValueVisible: false,
-                                   crosshairMarkerVisible: true });
-  h1.priceScale("cvd").applyOptions({ visible: false, scaleMargins: { top: 0.1, bottom: 0.1 } });
-  let subMode = localStorage.getItem("subMode") === "htf" ? "htf" : "vol";
-  let lastH1Len = 0, baseTagTxt = "", highTagTxt = "";
-  let lastM15Bars = [], lastH1Bars = [], lastForming = null, lastFormingH1 = null;
-  let lastClosedCvd = 0, hasCvdData = false;
-  const volBar = b => ({ time: b.time, value: b.vol ?? b.tick_volume ?? 0,
-                         color: b.close >= b.open ? "rgba(46,230,182,0.55)" : "rgba(255,92,122,0.55)" });
-
-  function buildCvdSeries(bars) {
-    let acc = 0, any = false;
-    const pts = [];
-    for (const b of bars) {
-      if (b.delta != null && isFinite(b.delta)) {
-        acc += Number(b.delta);
-        any = true;
-        pts.push({ time: b.time, value: acc });
-      }
-    }
-    return { pts, end: acc, any };
-  }
-
-  // 副图只放当前模式那一路数据：两路混在同一张图会撑出不同的时间轴点集，柱子就和主图错位。
-  function renderSubBars() {
-    const vol = subMode === "vol";
-    const m15bars = lastForming ? lastM15Bars.concat([lastForming]) : lastM15Bars;
-    const h1bars = lastFormingH1 ? lastH1Bars.concat([lastFormingH1]) : lastH1Bars;
-    h1v.setData(vol ? m15bars.map(volBar) : []);
-    const closedCvd = buildCvdSeries(lastM15Bars);
-    lastClosedCvd = closedCvd.end;
-    hasCvdData = closedCvd.any || (lastForming != null && lastForming.delta != null && isFinite(lastForming.delta));
-    if (vol && hasCvdData) {
-      const pts = closedCvd.pts.slice();
-      if (lastForming && lastForming.delta != null && isFinite(lastForming.delta)) {
-        pts.push({ time: lastForming.time, value: lastClosedCvd + Number(lastForming.delta) });
-      }
-      h1cvd.setData(pts);
-    } else {
-      h1cvd.setData([]);
-    }
-    if (vol) $("h1Title").textContent = hasCvdData ? "成交量 · CVD" : "成交量";
-    h1c.setData(vol ? [] : h1bars.map(b => ({ time: b.time, open: b.open, high: b.high,
-                                              low: b.low, close: b.close })));
-    h1e.setData(vol ? [] : h1bars.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
-  }
-
-  function applySubMode() {
-    const vol = subMode === "vol";
-    h1c.applyOptions({ visible: !vol }); h1e.applyOptions({ visible: !vol });
-    h1v.applyOptions({ visible: vol }); h1cvd.applyOptions({ visible: vol });
-    renderSubBars();
-    $("h1Title").textContent = vol ? (hasCvdData ? "成交量 · CVD" : "成交量") : "大方向";
-    $("highTag").textContent = vol ? baseTagTxt : highTagTxt;
-    const r = vol ? m15.timeScale().getVisibleLogicalRange()
-                  : (lastH1Len ? { from: lastH1Len - 120, to: lastH1Len + 8 } : null);
-    if (r) h1.timeScale().setVisibleLogicalRange(r);
-  }
-  // 成交量模式下，副图时间轴跟着主图走（两边根数一致，逻辑区间直接复用）
-  m15.timeScale().subscribeVisibleLogicalRangeChange(r => {
-    if (subMode === "vol" && r) h1.timeScale().setVisibleLogicalRange(r);
+  const panes=window.createTraderPanes({main:m15, mainC:m15c, mainE:m15e, high:h1, volume:volumeChart,
+    candleOpts, colors:C, narrow:()=>compactCharts.matches});
+  m15.timeScale().subscribeVisibleLogicalRangeChange(() => {
     requestOverlay();
     requestHeat();
   });
-  applySubMode();
+  function foldPanel(name, folded) {
+    $(name+"Panel").classList.toggle("folded",folded);
+    $(name+"Btn").setAttribute("aria-expanded",String(!folded));
+    const checkbox=$("show_"+name);
+    if (checkbox) checkbox.checked=!folded;
+    panes.layout();
+  }
 
   let barTimes = new Set();
-  let lastM15Len = 0, lastM15T = 0, firstLoad = true, lastBarT = 0, lastMarket = "";
+  let lastBarT = 0, lastMarket = "";
 
   // 每次换市场或变更品种/周期都开启新一代视图，旧请求即使晚到也不能覆盖它。
   let view = new AbortController(), activeId = null, stream = null, mutating = false;
@@ -180,7 +120,6 @@
     if (!d || view !== current) return;
     if (d.booting) {
       if (lastMarket) {
-        [m15c, m15e, h1c, h1e, h1v, h1cvd].forEach(series => series.setData([]));
         startMarket("");
       }
       return;
@@ -188,52 +127,19 @@
     const market = JSON.stringify(d.market || []);
     if (d.market && market !== JSON.stringify([S.source, S.symbol, S.interval])) return;
     if (market !== lastMarket) startMarket(market);
-    const m = d.m15.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
-    const lastT = m.length ? m[m.length - 1].time : 0;
-    if (m.length !== lastM15Len || lastT !== lastM15T) {
-      m15c.setData(m);
-      m15e.setData(d.m15.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
-      lastM15Len = m.length; lastM15T = lastT;
-      barTimes = new Set(m.map(b => b.time));
-      lastH1Len = d.h1.length;
-      lastM15Bars = d.m15; lastH1Bars = d.h1;
-      lastForming = d.forming || null; lastFormingH1 = d.forming_h1 || null;
-      renderSubBars();
-      if (firstLoad) {
-        m15.timeScale().setVisibleLogicalRange(compactCharts.matches
-          ? { from: m.length - 55, to: m.length + 5 }
-          : { from: m.length - 150, to: m.length + 14 });
-        h1.timeScale().setVisibleLogicalRange(subMode === "vol"
-          ? { from: m.length - 150, to: m.length + 14 }
-          : { from: d.h1.length - 120, to: d.h1.length + 8 });
-        firstLoad = false;
-      }
-    }
-    if (d.forming) {
-      m15c.update(d.forming); barTimes.add(d.forming.time);
-      lastForming = d.forming;
-      if (subMode === "vol") {
-        h1v.update(volBar(d.forming));   // 正在走的这根也显示成交量
-        if (hasCvdData && d.forming.delta != null && isFinite(d.forming.delta)) {
-          h1cvd.update({ time: d.forming.time, value: lastClosedCvd + Number(d.forming.delta) });
-        }
-      }
-    }
-    lastBarT = Math.max(lastM15T, d.forming ? d.forming.time : 0);
-    if (d.forming_h1) {
-      lastFormingH1 = d.forming_h1;
-      if (subMode === "htf") h1c.update(d.forming_h1);
-    }
+    if (!Array.isArray(d.m15)) return;
+    const {current:forming,changed}=panes.rows(d,S);
+    if (changed) barTimes = new Set(d.m15.map(b=>b.time));
+    if (forming) barTimes.add(forming.time);
+    lastBarT=forming?.time || d.m15.at(-1)?.time || 0;
     requestOverlay();
     requestHeat();
   }
 
   function startMarket(key) {
     lastMarket = key;
-    firstLoad = true;
-    lastM15Len = lastM15T = lastH1Len = lastBarT = 0;
-    lastM15Bars = []; lastH1Bars = []; lastForming = null; lastFormingH1 = null;
-    lastClosedCvd = 0; hasCvdData = false;
+    lastBarT=0;
+    panes.reset();
     barTimes.clear();
     accountStopFills = []; accountStopSig = "";
     setPriceLines({});
@@ -539,12 +445,9 @@
     stream?.close(); stream = null;
     activeId = id; S = null; lastPrice = null; CFG = {}; cfgLoaded = false;
     startMarket('');
-    [m15c, m15e, h1c, h1e, h1v].forEach(series => series.setData([]));
-    baseTagTxt = highTagTxt = '';
+    for (const name of ["h1","volume"]) foldPanel(name,false);
     const preference = key => localStorage.getItem(displayKey(key)) ?? localStorage.getItem(key);
-    subMode = preference('subMode') === 'htf' ? 'htf' : 'vol';
     showHeat = preference('showHeat') !== '0'; showVP = preference('showVP') !== '0';
-    applySubMode();
     heatSig = ''; hctx.clearRect(0, 0, hv.width, hv.height); octx.clearRect(0, 0, ov.width, ov.height);
     liveSeg = null; segs.clear(); setLive(false); streamAtBottom = true;
     pane.innerHTML = '<div class="stream-empty" id="streamEmpty">等待当前市场的分析…</div>';
@@ -552,7 +455,7 @@
     $('streamSub').textContent = '等待下一根';
     $('posDot').classList.remove('on');
     ['decCards', 'positionDetail', 'demoFills', 'tab-timeline', 'tab-settings', 'hiTf', 'tfChip', 'marketSource',
-      'baseTag', 'highTag', 'cdLabel'].forEach(id => $(id).replaceChildren());
+      'baseTag', 'highTag', 'volumeTag', 'cdLabel'].forEach(id => $(id).replaceChildren());
     ['symName', 'price', 'cdNum'].forEach(id => $(id).textContent = '—');
     $('cdProg').style.strokeDashoffset = '119.4';
     const cdBox = $('cdNum').closest('.countdown');
@@ -780,7 +683,9 @@
       $("marketSource").textContent = marketLabels[s.source] || "行情";
       applyHeatToggle(isBinanceSource(s.source));
     }
+    const newMarket=!S||S.symbol!==s.symbol||S.interval!==s.interval||S.trading?.mode!==s.trading?.mode;
     S = s;
+    if(newMarket) { $("authorComparison").hidden=true; loadComparison(); }
     if (first) {
       if (id) loadMarkets();
       connectStream();
@@ -888,10 +793,7 @@
       $("cdNum").textContent = "--:--";
       $("cdProg").style.strokeDashoffset = "119.4";
     }
-    baseTagTxt = (s.interval || "").toUpperCase();
-    highTagTxt = (s.high_interval || "").toUpperCase();
-    $("baseTag").textContent = baseTagTxt;
-    $("highTag").textContent = subMode === "vol" ? baseTagTxt : highTagTxt;
+    panes.labels(s);
     $("cdLabel").textContent = s.interval ? `${s.interval} 收盘` : "本根收盘";
     const cdBox = $("cdNum").closest(".countdown");
     if (cdBox) cdBox.title = s.interval ? `距本根 ${s.interval} 收盘` : "距本根收盘";
@@ -954,7 +856,7 @@
         <span class="muted small mono">${d.settled_at ? mdhm(d.settled_at) : (d.t ? mdhm(d.t + s.tf_sec) : "")}</span></div>
         <div>${actBadge(d)} ${cycleChip(d.cycle)}</div>`;
       if (d.action === "tp1_partial" && d.exit) h += `<div class="kv"><div><span>平半仓价</span><b class="c-tp">${fx(d.exit)}</b></div>
-        <div><span>已锁收益</span><b class="c-tp">${d.realized_R ? "+" + Number(d.realized_R).toFixed(2) + "R" : "—"}</b></div>
+        <div><span>减仓盈亏（未扣费）</span><b class="${d.realized_R<0?"c-sl":"c-tp"}">${d.realized_R!=null ? (d.realized_R>0?"+":"") + Number(d.realized_R).toFixed(3) + "R" : "—"}</b></div>
         <div><span>剩余止损</span><b class="c-sl">${fx(d.sl)}</b></div>
         <div><span>剩余 TP2</span><b class="c-tp">${fx(d.tp2)}</b></div></div>`;
       else if (d.reverse_exit && d.entry) h += `<div class="kv"><div><span>平仓触发价</span><b class="c-sl">${fx(d.entry)}</b></div>
@@ -1124,6 +1026,17 @@
   }
 
   let fillSig = "";
+  async function loadComparison() {
+    if (document.hidden || !S || mutating) return;
+    const node=$("authorComparison"), before=view;
+    if (S.trading?.mode!=="demo") {node.hidden=true;return;}
+    const x=await readView("/api/strategy-comparison");
+    if (!x || before!==view || S?.symbol!==x.symbol || S?.interval!==x.interval) return;
+    window.renderComparison(node,x,esc,fx,mdhm);
+  }
+  setInterval(loadComparison,10000);
+
+
   async function loadDemoFills() {
     if (document.hidden || !S || mutating) return;
     const box = $("demoFills"), current = view, symbol = S.symbol;
@@ -1152,11 +1065,11 @@
       const side = t.side === "BUY" ? "买入" : "卖出";
       const pnl = Number(t.pnl);
       return `<details style="border-top:1px solid #8884;padding:10px 0;font-variant-numeric:tabular-nums">
-        <summary style="cursor:pointer"><strong>${esc(t.kind)} · ${side}</strong>
+        <summary style="cursor:pointer"><strong>${esc(t.display_kind || t.kind)} · ${side}</strong>
         <span style="float:right;color:${pnl>0?'#25be94':pnl<0?'#f37272':'inherit'}">${pnl>0?'+':''}${esc(t.pnl)} USDT</span>
         <div class="muted small">${esc(at)} · ${esc(t.qty)} × ${esc(t.price)}</div></summary>
         <div class="small" style="line-height:1.8;overflow-wrap:anywhere">成交价 ${esc(t.price)} USDT · 数量 ${esc(t.qty)}<br>
-        手续费 ${esc(t.fee)} ${esc(t.asset)}<br>订单号 ${esc(t.order_id)}<br>成交编号 ${esc(t.trade_id)}</div></details>`;
+        手续费 ${esc(t.fee)} ${esc(t.asset)}<br>${t.close_net!=null?"扣本次手续费后 "+esc(t.close_net)+" USDT<br>":""}订单号 ${esc(t.order_id)}<br>成交编号 ${esc(t.trade_id)}</div></details>`;
     }).join("");
     box.innerHTML = `<div class="card-h"><span class="card-t">${data.mode === "live" ? "实盘" : "模拟盘"}成交 · ${esc(symbol)}</span><span class="muted small">${data.fills.length} 笔</span></div>
       <p class="muted small">${note}</p>
@@ -1182,15 +1095,17 @@
       const envName = s.trading?.mode === "live" ? "实盘" : "Demo";
       const x = accountLive ? s.trading.exchange_position : null;
       const actualBuy = x ? x.side === "buy" : buy;
-      const pnl = x ? x.unrealized_pnl : R;
-      const account = x ? `<div class="muted small">币安 ${envName} 账户实际数据</div>
+      const matched=x && p.venue_qty && x.side===p.side && Math.abs(x.quantity-p.venue_qty*(1-p.exit_fraction))<1e-8 && Math.abs(x.entry_price-p.entry)<1e-7;
+      const booked=matched?p.realized_R*p.initial_risk*p.venue_qty:0;
+      const pnl = x ? Number(x.unrealized_pnl)+booked : R;
+      const account = x ? `<div class="muted small">币安 ${envName} 持仓综合盈亏（费前）</div>
         <div class="bigR" style="color:${pnl >= 0 ? C.up : C.down}">${pnl >= 0 ? "+" : ""}${Number(pnl).toFixed(x ? 4 : 2)} ${x ? "USDT" : "R"}</div>
-        ${x ? `<div class="muted small">收益率 ${x.roi_percent >= 0 ? "+" : ""}${Number(x.roi_percent).toFixed(4)}% · 标记价格 ${fx(x.mark_price)}</div>
+        ${x ? `<div class="muted small">剩仓浮动 ${Number(x.unrealized_pnl).toFixed(4)} · 本仓已实现 ${matched?booked.toFixed(4):"待核对"} USDT</div><div class="muted small">剩仓收益率 ${x.roi_percent >= 0 ? "+" : ""}${Number(x.roi_percent).toFixed(4)}% · 标记价格 ${fx(x.mark_price)}</div>
         <div class="kv"><div><span>实际入场均价</span><b class="c-entry">${fx(x.entry_price)}</b></div>
         <div><span>实际数量</span><b>${x.quantity} ${esc(s.symbol.replace(/USDT$/, ""))}</b></div>
         <div><span>名义仓位</span><b>${Number(x.notional).toFixed(2)} USDT</b></div>
         <div><span>杠杆 / 强平价</span><b>${x.leverage}× / ${x.liquidation_price ? fx(x.liquidation_price) : "—"}</b></div></div>
-        <div class="muted small">策略参考：${R >= 0 ? "+" : ""}${R.toFixed(2)} R（按策略入场价计算，不是账户实际盈亏）</div>` : `<div class="muted small">账户数据暂不可用${s.trading?.position_error ? "：" + esc(s.trading.position_error) : ""}</div>`}` : "";
+        <div class="muted small">${esc(p.venue_review || (s.trading.mode==="demo"?"等待成交复核":""))}${p.venue_sl?" · 云端止损 "+fx(p.sl)+" · 币安保护 "+fx(p.venue_sl):""}</div>` : `<div class="muted small">账户数据暂不可用${s.trading?.position_error ? "：" + esc(s.trading.position_error) : ""}</div>`}` : "";
       h = `<div class="card"><div class="card-h"><span class="card-t">POSITION · ${accountLive ? envName + " 持仓" : "模拟持仓"}</span>
         <span class="badge ${actualBuy ? "b-buy" : "b-sell"}">${actualBuy ? "多单" : "空单"}${s.tentative_fill ? " · 已成交(收盘确认)" : ""}</span></div>
         ${account}
@@ -1200,14 +1115,14 @@
           <span class="bar-lbl" style="left:${pos(p.entry)}%;color:${C.entry}">策略入场</span>
           <span class="bar-lbl" style="left:${pos(p.tp1)}%;color:${C.tp}">TP1</span>
           <span class="bar-lbl" style="left:${pos(p.tp2)}%;color:${C.tp}">TP2</span></div>
-        <div class="kv"><div><span>策略入场</span><b class="c-entry">${fx(p.entry)}</b></div>
+        <div class="kv"><div><span>${p.venue_qty?"成交均价":"策略入场"}</span><b class="c-entry">${fx(p.entry)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(p.sl)}</b></div>
         <div><span>TP1</span><b class="c-tp">${fx(p.tp1)}</b></div>
         <div><span>TP2</span><b class="c-tp">${fx(p.tp2)}</b></div>
         <div><span>每 R 风险</span><b>${fx(p.risk)}</b></div>
-        <div><span>半仓</span><b>${p.half_closed ? "TP1 已平一半" : "未平"}</b></div>
+        <div><span>半仓</span><b>${p.partial_price ? "减仓均价 "+fx(p.partial_price) : p.half_closed ? "TP1 已平一半" : "未平"}</b></div>
         ${(o && o.side !== p.side && o.entry) ? `<div><span>反向平仓</span><b class="c-sl">${fx(o.entry)} (${o.kind === "stop" ? "突破" : "限价"})</b></div>` : ""}</div>
-        <div class="muted small">止盈止损及反向平仓触价即实时结算（不等收盘）；TP1 平一半，剩半仓用原止损扛到 TP2。</div></div>`;
+        <div class="muted small">${p.venue_qty ? "止盈监控可成交报价，实际成交可能滑点。综合盈亏包含本仓已实现盈亏，未扣手续费和资金费。" : "盘中监控止盈止损，TP1 分批平仓。"}</div></div>`;
     } else if (o) {
       const dist = s.price != null ? (o.entry - s.price) : null;
       const accountLive = s.trading && ["demo", "live"].includes(s.trading.mode) && s.trading.enabled;
@@ -1235,7 +1150,7 @@
     } else {
       line = actBadge(st);
       if (st.action === "filled") line += `@ ${fx(st.filled_at)}`;
-      else if (st.action === "tp1_partial") line += `@ ${fx(st.exit)}${st.realized_R ? ` <span class="mono small c-tp">+${Number(st.realized_R).toFixed(2)}R</span>` : ""}`;
+      else if (st.action === "tp1_partial") line += `@ ${fx(st.exit)}${st.realized_R ? ` <span class="mono small ${st.realized_R<0?"c-sl":"c-tp"}">${st.realized_R>0?"+":""}${Number(st.realized_R).toFixed(3)}R</span>` : ""}`;
       else if (st.action === "auto_exit") line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
       else if (st.reverse_exit && st.entry) line += `<span class="mono small">@ ${fx(st.entry)} · 仅平仓</span>`;
       else if (st.entry) line += `<span class="mono small">${fx(st.entry)} / SL ${fx(st.sl)}</span>`;
@@ -1470,6 +1385,16 @@
         <div class="set-hint">模拟盘：${tc.demo.configured ? '已配置 ' + esc(tc.demo.key_mask) : '未配置'} · 实盘：${tc.live.configured ? '已配置 ' + esc(tc.live.key_mask) : '未配置'}。两套 Key 独立保存；切换实盘需明确确认，账户有持仓或待触发策略单时禁止切换。</div>
       </div>
 
+      <div class="card" id="strategySwitches"><div class="card-h"><span class="card-t">策略控制</span>
+        <span class="muted small">全部监控品种 · 自动保存</span></div>
+        <div class="set-row"><label for="setReverse">反向平仓 · 仅 Demo</label>${assistSwitch("setReverse","反向平仓",CFG.reverse_close,true)}</div>
+        <div class="set-hint">开启后，AI 发出反向信号会先平仓，通过风控才挂新单。关闭后只提示机会。已提交的委托继续对账。</div>
+        <div class="set-row"><label for="setWake">铁丝网提前唤醒</label>${assistSwitch("setWake","铁丝网提前唤醒",CFG.early_wake,true)}</div>
+        <div class="set-hint">跳过期间，收盘确认有效突破就提前交给 AI 判断。关闭后等待原定根数。</div>
+        <div class="set-row"><label for="setShadow">作者原版影子策略</label>${assistSwitch("setShadow","作者原版影子策略",CFG.author_shadow,true)}</div>
+        <div class="set-hint">在 Demo 中独立调用当前模型，会消耗额外 Token。只模拟成交，结果显示在「决策」。中断超一根收盘线会分段统计。</div>
+      </div>
+
       <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span>
         <span class="muted small">仅币安可用</span></div>
         <div class="settings-item">
@@ -1552,10 +1477,11 @@
       </div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
-        <div class="set-row"><label>副图显示</label>
-          <select class="sel w" id="setSub">
-            <option value="vol">成交量</option><option value="htf">大周期 K 线</option></select></div>
-        <div class="set-hint">主图下面那一格。默认成交量；也可以换成大周期（${CFG.high_interval}）K 线看大方向。只改显示，不影响 AI。</div></div>
+        <div class="set-row"><label for="show_h1">大周期 K 线与 EMA20</label>
+          <label class="switch"><input type="checkbox" id="show_h1"><span class="slider"></span></label></div>
+        <div class="set-row"><label for="show_volume">主周期成交量</label>
+          <label class="switch"><input type="checkbox" id="show_volume"><span class="slider"></span></label></div>
+        <div class="set-hint">两张副图可分别折叠，切换品种后默认全部展开。只影响图表显示。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上叠加</span><span class="muted small">仅币安可用</span></div>
         <div class="settings-item">
@@ -1663,11 +1589,11 @@
         };
       }
     }
-    $("setSub").value = subMode;
-    $("setSub").onchange = () => {
-      subMode = $("setSub").value === "htf" ? "htf" : "vol";
-      localStorage.setItem(displayKey("subMode"), subMode); applySubMode();
-    };
+    for (const name of ["h1","volume"]) {
+      const checkbox=$("show_"+name);
+      checkbox.checked=!$(name+"Panel").classList.contains("folded");
+      checkbox.onchange=()=>foldPanel(name,!checkbox.checked);
+    }
     $("setHeat").onchange = () => {
       showHeat = $("setHeat").checked; localStorage.setItem(displayKey("showHeat"), showHeat ? "1" : "0"); applyHeatToggle();
     };
@@ -1708,6 +1634,18 @@
         setTimeout(() => { msg.textContent = ""; }, 2500);
       } else { msg.textContent = ""; }
     };
+    for(const [id,key] of [["setReverse","reverse_close"],["setWake","early_wake"],["setShadow","author_shadow"]]){
+      $(id).onchange=async e=>{
+        const box=e.target, checked=box.checked;
+        box.disabled=true;
+        try{
+          const result=await postCfg({[key]:checked});
+          box.checked=result?.config?.[key]??!checked;
+          if(result?.ok){ CFG=result.config; loadComparison(); }
+        }catch{box.checked=!checked;toast("开关保存失败");}
+        finally{box.disabled=false;}
+      };
+    }
     $("shareCloudStats").onchange = async e => {
       const box=e.target, wanted=box.checked; box.disabled=true;
       try { const result=await postCfg({share_telemetry:wanted}); if(!result?.ok)box.checked=!wanted; }
@@ -1819,8 +1757,9 @@
   async function reloadIfSettings() { if ($("tab-settings").classList.contains("active")) loadSettings(); }
   $("openTradingConfigTop").onclick = openTradingConfigDialog;
   $("sideBtn").onclick = () => $("main").classList.toggle("no-side");
-  $("h1Btn").onclick = () => $("h1Panel").classList.toggle("folded");
-  $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();
+  for (const name of ["h1","volume"]) $(name+"Btn").onclick=()=>
+    foldPanel(name,!$(name+"Panel").classList.contains("folded"));
+  $("fitBtn").onclick = panes.latest;
   $("aiPill").onclick = async () => {
     if (!S || mutating) return;
     const current = view;

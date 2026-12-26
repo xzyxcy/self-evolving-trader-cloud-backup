@@ -41,8 +41,7 @@
   let BASE = "", activeId = null, S = null, CFG = null, marketData = null, tradingCfg = null;
   let lastPrice = null, mutating = false, timers = [], stream = null, streamErr = 0;
   let segs = new Map(), liveSeg = null, lastStreamSig = "", decSig = "", posSig = "", tlSig = "", topSig = "";
-  let subMode = localStorage.getItem("set.subMode") || "main";
-  let lastBarKey = "", lastChartKey = "";
+  let panes=null, barGeneration=0, pendingBars=null;
 
   /* ---------------- 基础请求 ---------------- */
   function normalizeUrl(raw) {
@@ -139,15 +138,15 @@
   }
 
   /* ---------------- 图表 ---------------- */
-  let LW = null, chart = null, mainC = null, mainE = null, subChart = null, subC = null, subV = null;
-  let priceLines = [], plSig = "", mkSig = "", barTimes = new Set(), forming = null;
+  let LW = null, chart = null, mainC = null, mainE = null, highChart = null, volumeChart = null;
+  let priceLines = [], plSig = "", mkSig = "", barTimes = new Set();
   function chartOpts() {
     return {
-      autoSize: true,
-      layout: { background: { type: "solid", color: "transparent" }, textColor: "#7a8a9e",
-                fontFamily: "ui-monospace, Consolas, monospace", fontSize: 10, attributionLogo: false },
+      autoSize: true, handleScroll:{vertTouchDrag:false},
+      layout: { background: { type: "solid", color: "transparent" }, textColor: "#a5b5c9",
+                fontFamily: "ui-monospace, Consolas, monospace", fontSize: 13, attributionLogo: false },
       grid: { vertLines: { color: "rgba(120,190,235,.05)" }, horzLines: { color: "rgba(120,190,235,.06)" } },
-      rightPriceScale: { borderColor: "rgba(120,190,235,.14)", scaleMargins: { top: .08, bottom: .08 } },
+      rightPriceScale: { minimumWidth:80, borderColor: "rgba(120,190,235,.14)", scaleMargins: { top: .08, bottom: .08 } },
       timeScale: { borderColor: "rgba(120,190,235,.14)", rightOffset: 6, barSpacing: 7,
                    timeVisible: true, secondsVisible: false, tickMarkFormatter: hm },
       crosshair: { mode: LW.CrosshairMode.Normal,
@@ -169,7 +168,9 @@
   async function setupCharts() {
     try { LW = await loadChartLib(); } catch { $("mainChart").innerHTML = '<div class="empty">图表组件加载失败，请检查服务器连接</div>'; return; }
     C = colors();
-    if (chart) { try { chart.remove(); } catch {} }
+    ++barGeneration; pendingBars=null;
+    panes?.remove(); chart?.remove();
+    priceLines=[]; plSig=mkSig=""; barTimes.clear();
     $("mainChart").innerHTML = "";
     chart = LW.createChart($("mainChart"), chartOpts());
     const candle = { upColor: C.up, downColor: C.down, borderUpColor: C.up, borderDownColor: C.down,
@@ -177,24 +178,15 @@
     mainC = chart.addCandlestickSeries(candle);
     mainE = chart.addLineSeries({ color: C.ema, lineWidth: 2, priceLineVisible: false,
                                   lastValueVisible: false, crosshairMarkerVisible: false });
-    $("subChart").hidden = true;
-    subChart = LW.createChart($("subChart"), Object.assign(chartOpts(), {
-      timeScale: { borderColor: "rgba(120,190,235,.14)", rightOffset: 6, barSpacing: 6,
-                   timeVisible: true, tickMarkFormatter: hm },
-    }));
-    subC = subChart.addCandlestickSeries(candle);
-    subV = subChart.addHistogramSeries({ priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false });
-    applySubMode();
-    lastChartKey = "";
+    highChart=LW.createChart($("h1Chart"), chartOpts());
+    volumeChart=LW.createChart($("volumeChart"), chartOpts());
+    panes=window.createTraderPanes({main:chart,mainC,mainE,high:highChart,volume:volumeChart,
+      candleOpts:candle, colors:C, narrow:()=>window.innerWidth<=900});
   }
-  function applySubMode() {
-    $("subSeg").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.sub === subMode));
-    if (!subChart) return;
-    const isMain = subMode === "main";
-    $("subChart").hidden = isMain;
-    subC.applyOptions({ visible: subMode === "htf" });
-    subV.applyOptions({ visible: subMode === "vol" });
-    setTimeout(() => { chart?.resize(); if (!isMain) subChart.resize(); chart?.timeScale().fitContent(); if (!isMain) subChart.timeScale().fitContent(); loadBars(); }, 60);
+  function foldPanel(name,folded) {
+    $(name+"Panel").classList.toggle("folded",folded);
+    $(name+"Btn").setAttribute("aria-expanded",String(!folded));
+    panes?.layout();
   }
   function setPriceLines(s) {
     if (!mainC) return;
@@ -262,31 +254,19 @@
     if (sig !== mkSig) { mkSig = sig; mainC.setMarkers(markers); }
   }
   async function loadBars() {
-    if (!S || !mainC || mutating || document.hidden) return;
+    if (!S || !panes || mutating || document.hidden || pendingBars===barGeneration) return;
+    const generation=pendingBars=barGeneration;
     try {
       const d = await api("/api/bars", { timeout: 6000 });
-      if (!d || d.booting || !Array.isArray(d.m15)) return;
-      if (d.market && JSON.stringify(d.market) !== JSON.stringify([S.source, S.symbol, S.interval])) return;
-      const key = JSON.stringify([d.market, d.m15.length, d.m15.at(-1)?.time, d.forming?.close, d.h1?.length]);
-      if (key === lastBarKey) return;
-      const reset = key.split(",")[0] !== lastChartKey.split(",")[0];
-      lastBarKey = key; lastChartKey = key;
-      const m = d.m15.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
-      mainC.setData(m);
-      mainE.setData(d.m15.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
-      if (d.forming) mainC.update({ time: d.forming.time, open: d.forming.open, high: d.forming.high, low: d.forming.low, close: d.forming.close });
-      barTimes = new Set(m.map(b => b.time));
-      if (reset) setTimeout(() => chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, m.length - 100), to: m.length + 8 }), 30);
-      // 副图
-      if (subMode === "vol" && Array.isArray(d.h1)) {
-        const v = d.h1.map(b => ({ time: b.time, value: b.vol ?? b.tick_volume ?? 0,
-                                   color: b.close >= b.open ? "rgba(255,92,122,.55)" : "rgba(46,230,182,.55)" }));
-        subV.setData(v);
-      } else if (subMode === "htf" && Array.isArray(d.h1)) {
-        subC.setData(d.h1.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close })));
-      }
+      if (!S || !d || generation!==barGeneration || (d.market_id && d.market_id!==activeId)) return;
+      if (d.booting) { panes.reset(); barTimes.clear(); return; }
+      if (!Array.isArray(d.m15) || (d.market && JSON.stringify(d.market)!==JSON.stringify([S.source,S.symbol,S.interval]))) return;
+      const {current,changed}=panes.rows(d,S);
+      if (changed) barTimes=new Set(d.m15.map(b=>b.time));
+      if (current) barTimes.add(current.time);
       setPriceLines(S); setEvents(S);
-    } catch {}
+    } catch (e) { if (generation===barGeneration) console.warn("图表更新失败",e.message); }
+    finally { if (pendingBars===generation) pendingBars=null; }
   }
 
   /* ---------------- 状态渲染 ---------------- */
@@ -296,6 +276,7 @@
     topSig = sig;
     $("symName").textContent = s.symbol || "—";
     $("tfChip").textContent = s.interval || "";
+    panes?.labels(s);
     $("marketSource").textContent = s.feed_backend === "binance_spot_proxy" ? "BINANCE · PERP / 现货信号"
       : (s.source === "binance" ? "BINANCE · PERP" : s.source === "binance_spot" ? "BINANCE · SPOT" : s.source || "行情");
     const pe = $("price");
@@ -367,7 +348,7 @@
         <span class="muted small mono">${d.settled_at ? mdhm(d.settled_at) : (d.t ? mdhm(d.t + s.tf_sec) : "")}</span></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">${actBadge(d)} ${cycleChip(d.cycle)}</div>`;
       if (d.action === "tp1_partial" && d.exit) h += `<div class="kv"><div><span>平半仓价</span><b class="c-tp">${fx(d.exit)}</b></div>
-        <div><span>已锁收益</span><b class="c-tp">${d.realized_R ? "+" + Number(d.realized_R).toFixed(2) + "R" : "—"}</b></div>
+        <div><span>减仓盈亏（未扣费）</span><b class="${d.realized_R<0?"c-sl":"c-tp"}">${d.realized_R!=null ? (d.realized_R>0?"+":"") + Number(d.realized_R).toFixed(3) + "R" : "—"}</b></div>
         <div><span>剩余止损</span><b class="c-sl">${fx(d.sl)}</b></div><div><span>剩余 TP2</span><b class="c-tp">${fx(d.tp2)}</b></div></div>`;
       else if (d.reverse_exit && d.entry) h += `<div class="kv"><div><span>平仓触发价</span><b class="c-sl">${fx(d.entry)}</b></div>
         <div><span>方式</span><b>${d.action === "place_stop" ? "突破触发·仅平仓" : "限价触发·仅平仓"}</b></div></div>`;
@@ -458,7 +439,7 @@
     } else {
       line = actBadge(st);
       if (st.action === "filled") line += ` @ ${fx(st.filled_at)}`;
-      else if (st.action === "tp1_partial") line += ` @ ${fx(st.exit)}${st.realized_R ? ` <b class="c-tp small">+${Number(st.realized_R).toFixed(2)}R</b>` : ""}`;
+      else if (st.action === "tp1_partial") line += ` @ ${fx(st.exit)}${st.realized_R ? ` <b class="${st.realized_R<0?"c-sl":"c-tp"} small">${st.realized_R>0?"+":""}${Number(st.realized_R).toFixed(3)}R</b>` : ""}`;
       else if (st.action === "auto_exit") line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
       else if (st.reverse_exit && st.entry) line += `<span class="mono small">@ ${fx(st.entry)} · 仅平仓</span>`;
       else if (st.entry) line += `<span class="mono small">${fx(st.entry)} / SL ${fx(st.sl)}</span>`;
@@ -710,6 +691,16 @@
         <div class="set-row"><label for="setTf">当前周期</label><select id="setTf" class="sel">${iv}</select></div>
         <div class="set-hint">大周期：${esc(CFG.high_interval)}（自动）。切换市场会结束当前模拟局。</div></div>
 
+      <div class="card" id="strategySwitches"><div class="card-h"><span class="card-t">策略控制</span>
+        <span class="muted small">全部监控品种 · 自动保存</span></div>
+        <div class="set-row"><label for="setReverse">反向平仓 · 仅 Demo</label>${switchHtml("setReverse",CFG.reverse_close)}</div>
+        <div class="set-hint">开启后，AI 发出反向信号会先平仓，通过风控才挂新单。关闭后只提示机会。已提交的委托继续对账。</div>
+        <div class="set-row"><label for="setWake">铁丝网提前唤醒</label>${switchHtml("setWake",CFG.early_wake)}</div>
+        <div class="set-hint">跳过期间，收盘确认有效突破就提前交给 AI 判断。关闭后等待原定根数。</div>
+        <div class="set-row"><label for="setShadow">作者原版影子策略</label>${switchHtml("setShadow",CFG.author_shadow)}</div>
+        <div class="set-hint">在 Demo 中独立调用当前模型，会消耗额外 Token。只模拟成交，结果显示在「决策」。中断超一根收盘线会分段统计。</div>
+      </div>
+
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span><span class="muted small">${CFG.model?.is_custom ? "自定义" : "默认网关"}</span></div>
         <div class="set-row"><label for="setBase">API URL</label></div><input id="setBase" class="txt" value="${esc(CFG.model?.base || "")}" placeholder="https://.../v1">
         <div class="set-row"><label for="setModel">模型名</label></div><input id="setModel" class="txt" value="${esc(CFG.model?.model || "")}" placeholder="接口支持的型号">
@@ -778,6 +769,18 @@
     };
     $("setTf").onchange = e => applyMarket({ interval: e.target.value });
     $("setOF").onchange = e => applyMarket({ orderflow: e.target.checked });
+    for(const [id,key] of [["setReverse","reverse_close"],["setWake","early_wake"],["setShadow","author_shadow"]]){
+      $(id).onchange=async e=>{
+        const box=e.target, checked=box.checked;
+        box.disabled=true;
+        try{
+          const result=await postCfg({[key]:checked});
+          box.checked=result?.config?.[key]??!checked;
+          if(result?.ok){ CFG=result.config; loadComparison(); }
+        }catch{box.checked=!checked;toast("开关保存失败");}
+        finally{box.disabled=false;}
+      };
+    }
     $("shareCloudStats").onchange = async e => {
       const box=e.target, wanted=box.checked; box.disabled=true;
       try { const result=await postCfg({share_telemetry:wanted}); if(!result?.ok)box.checked=!wanted; }
@@ -852,6 +855,14 @@
   }
 
   /* ---------------- 轮询与生命周期 ---------------- */
+  async function loadComparison() {
+    if (document.hidden || !S || mutating) return;
+    const node=$("authorComparison"), before=activeId;
+    if (S.trading?.mode!=="demo") {node.hidden=true;return;}
+    const x=await api("/api/strategy-comparison").catch(()=>null);
+    if (!x || before!==activeId || (x.market_id && x.market_id!==activeId) || S?.symbol!==x.symbol || S?.interval!==x.interval) return;
+    window.renderComparison(node,x,esc,fx,mdhm);
+  }
   async function loadAccountStops() {
     if (!S || mutating || document.hidden) return;
     if (S.trading?.mode !== "demo") {
@@ -872,11 +883,17 @@
   async function loadState() {
     if (mutating || document.hidden || !BASE) return;
     try {
+      const generation=barGeneration;
       const s = await api("/api/state", { timeout: 6000 });
+      if (generation!==barGeneration) return;
+      const first=!S;
       const id = s.multi_market ? s.market_id : null;
       const changed = id !== activeId || (S && [S.source, S.symbol, S.interval].join() !== [s.source, s.symbol, s.interval].join());
+      const refresh=!S||S.symbol!==s.symbol||S.interval!==s.interval||S.trading?.mode!==s.trading?.mode;
       S = s;
+      if(refresh){$("authorComparison").hidden=true;loadComparison();}
       if (changed) { activeId = id; resetView(); }
+      else if(first) loadBars();
       $("marketStrip").hidden = !id;
       if (s.booting) {
         $("price").textContent = "—"; setAi("初始化中", "正在连接行情…", "paused");
@@ -888,13 +905,17 @@
     } catch (e) { if (streamErr > 2) setAi("连接异常", "正在重试", "err"); }
   }
   function resetView() {
-    lastPrice = null; lastBarKey = ""; lastChartKey = ""; plSig = ""; mkSig = "";
+    ++barGeneration; pendingBars=null;
+    lastPrice=null; setPriceLines({}); mkSig=""; mainC?.setMarkers([]); barTimes.clear();
+    panes?.reset();
+    for (const name of ["h1","volume"]) foldPanel(name,false);
     accountStopFills = []; accountStopSig = "";
     decSig = posSig = tlSig = topSig = marketSig = "";
     segs.clear(); streamErr = 0;
     connectStream();
     loadMarkets();
-    loadBars();
+    if (S && (S.market_id || null)===activeId) loadBars();
+    else { S=null; loadState(); }
   }
   function startPolling() {
     stopPolling();
@@ -902,6 +923,7 @@
     timers.push(setInterval(loadBars, 3000));
     timers.push(setInterval(loadMarkets, 2500));
     timers.push(setInterval(loadAccountStops, 3000));
+    timers.push(setInterval(loadComparison,10000));
     loadSettings();
     loadState();
     connectStream();
@@ -912,18 +934,16 @@
     document.querySelectorAll(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + tab));
     $("main").scrollTop = 0;
     if (tab === "settings") loadSettings();
-    if (tab === "chart" && chart) setTimeout(() => chart.timeScale().fitContent(), 60);
+    if (tab === "chart") panes?.layout();
   }
 
   /* ---------------- 事件绑定 ---------------- */
   $("nav").addEventListener("click", e => {
     const b = e.target.closest("button[data-tab]"); if (b) switchTab(b.dataset.tab);
   });
-  $("subSeg").addEventListener("click", e => {
-    const b = e.target.closest("button[data-sub]"); if (!b) return;
-    subMode = b.dataset.sub; localStorage.setItem("set.subMode", subMode); applySubMode();
-  });
-  $("fitBtn").onclick = () => { chart?.timeScale().fitContent(); if (!["main"].includes(subMode)) subChart?.timeScale().fitContent(); };
+  for (const name of ["h1","volume"]) $(name+"Btn").onclick=()=>
+    foldPanel(name,!$(name+"Panel").classList.contains("folded"));
+  $("fitBtn").onclick = ()=>panes?.latest();
   $("btnApi").onclick = openTradingDialog;
   $("btnEmergency").onclick = emergencyStop;
   $("btnPause").onclick = $("aiPill").onclick = async () => {

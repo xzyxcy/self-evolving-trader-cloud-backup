@@ -123,6 +123,8 @@ def api_asset_quote():
     account = snapshot.get('data') or {}
     return JSONResponse(dict(configured=bool(owner),mode=cfg.mode,
                              as_of=account.get('as_of'),
+                             booked=sum(p.get('booked') or 0 for p in account.get('positions',[])),
+                             unmatched=any(p.get('booked') is None for p in account.get('positions',[])),
                              pnl=account.get('balance', {}).get('totalUnrealizedProfit'),
                              delayed=bool(snapshot.get('account_error'))),
                         headers={'Cache-Control':'no-store'})
@@ -169,6 +171,11 @@ def api_trading_emergency_stop():
     if manager is not None:
         return JSONResponse(manager.selected()[1].emergency_stop())
     return JSONResponse(engine.emergency_stop())
+
+
+@app.get("/api/strategy-comparison")
+def api_strategy_comparison():
+    return _read("shadow_status")
 
 
 @app.get("/api/trading/demo-fills")

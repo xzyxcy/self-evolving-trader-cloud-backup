@@ -367,10 +367,17 @@ class AIDecider:
             dec_kw["ltf_df"] = ltf_for_prompt
         if _accepts_kw(P.build_decide_prompt, "anchored"):
             dec_kw["anchored"] = use_anchored
+        reverse_demo = bool(state.position and getattr(self, "demo_reversal", lambda: False)())
+        if reverse_demo:
+            dec_kw["reverse_demo"]=True
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text, **dec_kw)
         if self.market_context:
             # 追加在最底部（绝不前置到 user 开头），避免破坏整段前缀 KV-Cache。
             user = user + '\n\n请在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。'
+        risk_config = getattr(self, "demo_risk_config", lambda: None)()
+        if risk_config and state.position is None:
+            user += (f"\n本账户开仓要求入场价与止损价相距至少入场价的 {risk_config.min_stop_distance_pct:.2%}。"
+                     "若合理的结构止损达不到此距离，返回 hold，勿为了过门槛强行放宽止损。")
         self._begin_turn(phase, system, user, cards_text)
         d, raw = self._ask_json(system, user, self.mtd, phase)
         # TP1 最小 ATR 校验（仅空仓开新单时校验；持仓反向单仅作平仓触发，不校验 TP1）
@@ -441,7 +448,31 @@ class AIDecider:
         if state.position is not None and action in ("place_stop","place_limit","modify","cancel"):
             opposite = (state.position.side,side) in (("buy","sell"),("sell","buy"))
             if opposite and action in ("place_stop","place_limit"):
-                reason = f"反向机会提示（仅观察）：{side}，参考价 {entry}。{reason}"
+                if reverse_demo and self.demo_reversal():
+                    from . import rules
+                    values = (entry, sl, tp1, tp2)
+                    blocked = []
+                    if not all(math.isfinite(v) and v > 0 for v in values):
+                        blocked.append("反向单缺少有效入场、止损或止盈")
+                    elif not math.isfinite(atr) or atr <= 0 or abs(tp1-entry) < min_tp1_pts:
+                        blocked.append("反向单第一目标不足最小 ATR 距离")
+                    else:
+                        blocked = list(check_entry_guardrails(
+                            action, side, entry, sl, norm_cycle, facts, prev_cycle=prev_cycle,
+                            cycle_streak=new_streak, prev_was_range=new_prev_was_range,
+                            cost_bps_roundtrip=C.SPREAD_BPS + 2*(C.SLIPPAGE_BPS+C.COMMISSION_BPS)))
+                        try:
+                            sl, tp1, tp2 = rules.enforce(side, entry, sl, tp1, tp2, atr=atr, cycle=norm_cycle)
+                        except rules.RuleError as err:
+                            blocked.append(str(err))
+                    self.last_trace["demo_reverse"] = dict(
+                        side=side, kind=action.removeprefix("place_"), blocked="；".join(blocked),
+                        entry=entry if not blocked else 0, sl=sl if not blocked else 0,
+                        tp1=tp1 if not blocked else 0, tp2=tp2 if not blocked else 0,
+                        atr=atr, cycle=norm_cycle)
+                    reason = "Demo 反向平仓，" + ("新单拦截：" + "；".join(blocked) if blocked else "确认空仓后挂反向单。") + reason
+                else:
+                    reason = f"反向机会提示（仅观察）：{side}，参考价 {entry}。{reason}"
             else:
                 reason = f"持仓按既定规则管理。{reason}"
             action, side = "hold", ""

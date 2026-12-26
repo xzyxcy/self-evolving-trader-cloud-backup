@@ -195,5 +195,17 @@ def history(symbol):
         status = c.execute("""SELECT COUNT(*),MAX(failures) FROM jobs
                                WHERE owner=? AND symbol=? AND done=0""",(owner,symbol)).fetchone()
     return dict(mode=mode,symbol=symbol,configured=bool(key),pending=status[0],warning=owner in receipt_errors or bool(status[1]),
-                fills=[dict(row) for row in rows])
+                fills=[display_fill(row) for row in rows])
 
+
+def display_fill(row):
+    item=dict(row)
+    if item["kind"]=="部分止盈":
+        gross=Decimal(item["pnl"])
+        if item["asset"]=="USDT":
+            net=gross-Decimal(item["fee"])
+            item["display_kind"]="减仓亏损" if net<0 else "减仓盈利" if net>0 else "减仓持平"
+            item["close_net"]=str(net)
+        else:
+            item["display_kind"]="减仓成交"
+    return item

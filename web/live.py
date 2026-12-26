@@ -23,11 +23,13 @@ from sim import config as C, data as D, cards as CARDS, labels as LAB
 from sim import llm as LLM
 from web import telemetry
 from web import orderflow as OF
-from sim.engine import EpisodeRunner
+from sim.engine import BarDecision, EpisodeRunner, _snap
 from sim.ai_decider import AIDecider
 from sim.chart_data import _chart_data
 from . import binance_feed as F
 from . import binance_spot as SPOT
+from . import demo_reverse, fill_basis
+from .binance_executor import UnfilledLimit
 from .binance_executor import ExecutionAdapter, ExecutorConfig, BinanceExecutor, _ACCOUNT_LOCK
 from . import trading_config
 from . import heat as HEAT
@@ -130,6 +132,12 @@ def _format_feishu_exit(symbol: str, interval: str, position, outcome: str,
                         exit_px: float | None, net_R: float | None, *, half_exit: bool = False) -> str:
     side = "多单" if position.side == "buy" else "空单"
     if half_exit:
+        if getattr(position,"partial_price",0):
+            price=position.partial_price
+            gross=position.realized_R*position.initial_risk*position.venue_qty
+            return (f"【模拟减仓成交】{symbol} · {interval} · {side}\n"
+                    f"减仓均价 {price:g} | 入场 {position.entry:g} | 已实现价差 {gross:+.4f} USDT（未扣费）\n"
+                    f"剩余止损 {position.sl} | TP2 {position.tp2}")
         return (f"【模拟半仓止盈提醒】{symbol} · {interval} · {side}\n"
                 f"TP1 平半仓：{position.tp1} | 入场：{position.entry}\n"
                 f"剩余半仓：止损 {position.sl} | TP2 {position.tp2}")
@@ -272,6 +280,9 @@ def saved_market(path: Path | None = SETTINGS_FILE) -> tuple[str, str, str]:
     return sym, iv, source
 
 
+SWITCHES={"reverse_close":"Demo 反向平仓", "early_wake":"铁丝网提前唤醒", "author_shadow":"作者原版影子策略"}
+
+
 class LiveEngine:
     # 周期标签和高周期行情提供器仍由 sim 进程共享，锁顺序：context → market → lock。
     _context_lock = threading.RLock()
@@ -314,6 +325,8 @@ class LiveEngine:
         self.feed_notice = ""
         self.connectivity_failed = False
         self.share_telemetry = False
+        self.reverse_close = self.early_wake = self.author_shadow = True
+        self.reverse_since = 0
         self.orderflow_on = True                # 默认开启订单流/期权辅助
         self.heat_ai_on = True                  # 默认开启热力图/成交量辅助
         self.feishu_webhook_url = ""
@@ -414,6 +427,10 @@ class LiveEngine:
         adapter = getattr(self, 'execution_adapter', None)
         if adapter is None:
             return {"ok": False, "error": "执行器未初始化"}
+        if demo_reverse.busy(self):
+            self.paused = True
+            demo_reverse.request_cancel(self)
+            return {"ok":True,"message":"已请求撤销反向委托并平仓"}
         result = adapter.emergency_stop()
         if result.get("ok"):
             self.paused = True
@@ -427,9 +444,52 @@ class LiveEngine:
         adapter.trade_allowed = (getattr(self, "source", None) == "binance"
                                  and getattr(getattr(self, "_feed", None), "backend", "") != "binance_spot_proxy")
         before = dataclasses.asdict(previous_position) if previous_position is not None else None
+        # A quote can cross both targets in one poll. Execute one confirmed
+        # full exit instead of fabricating or retrying an intermediate TP1 leg.
+        if (done and not previous_done and previous_position and position and
+                previous_position.venue_qty and not previous_position.half_closed and position.half_closed):
+            position=dataclasses.replace(previous_position)
+            self.runner.state.position=position
+            if self.runner.ep.steps:
+                last=self.runner.ep.steps[-1]
+                last["position"]=dataclasses.asdict(position)
+                last.setdefault("extra",{})["half_closed"]=False
         current = dataclasses.asdict(position) if position is not None else None
         try:
-            adapter.reconcile(before, current, previous_done, done, episode_id)
+            receipts = adapter.reconcile(before, current, previous_done, done, episode_id)
+            if fill_basis.active(self) and self.runner and self.runner.episode_id==episode_id:
+                try:
+                    fill_basis.settle(self, receipts)
+                except fill_basis.AwaitingPrice:
+                    fill_basis.defer(self, receipts)
+                    return False
+        except UnfilledLimit as exc:
+            # A terminal, zero-quantity FOK is a cancelled intent, never a simulated fill.
+            with self.lock:
+                r=self.runner
+                if r.episode_id!=episode_id:
+                    raise
+                if previous_position is not None:
+                    if done or not position.half_closed or previous_position.half_closed:
+                        raise
+                    r.state.position=dataclasses.replace(previous_position)
+                    self._intrabar_fill=self._venue_quote=None
+                    if r.ep.steps and r.ep.steps[-1].get("position"):
+                        r.ep.steps[-1]["position"]=dataclasses.asdict(previous_position)
+                    adapter._record("减仓未成交，保留原仓和保护止损")
+                    self._save_active()
+                    return False
+                r.state.position=None
+                r.state.risk=0
+                self._intrabar_fill=self._order_window=None
+                step=r.ep.steps[-1]
+                step.update(position=None,pending=None,
+                    decision=dataclasses.asdict(BarDecision("cancel",reason=str(exc))),
+                    extra={"applied":True,"no_fill":True})
+                r._finish(str(exc))
+                adapter._record(str(exc))
+                self._save_active()
+            return False
         except Exception as exc:
             with self.lock:
                 self.paused = True
@@ -529,13 +589,27 @@ class LiveEngine:
         adapter = getattr(self, 'execution_adapter', None)
         if adapter is not None and adapter.enabled:
             try:
-                if not self._reconcile_demo_flat(restoring=True):
+                if not demo_reverse.pending_recovery(self) and not self._reconcile_demo_flat(restoring=True):
                     position = self.runner.state.position if self.runner is not None else None
                     adapter.on_restore(position, self.runner.episode_id if self.runner is not None else "")
+                    fill_basis.restore(self)
+                    if self.runner and position is None and self.runner.state.pending:
+                        pending = self.runner.state.pending
+                        reason = self._demo_entry_guard(pending.entry, pending.sl)
+                        if reason:
+                            with self.lock:
+                                self.runner.state.pending = None
+                                j = self.queue[0]-1 if self.queue else len(m)-1
+                                decision = BarDecision("cancel", reason=f"[入场风控] 恢复时取消未触发策略单：{reason}")
+                                self.runner.ep.steps.append(_snap(j, m.iloc[j], self.runner.state, decision,
+                                                                  extra={"applied":True,"restored":True}))
+                                self._save_active()
             except Exception as exc:
                 with self.lock:
                     self.paused = True
                     self.error = f"{adapter.environment_label} 重启对账失败，已暂停：{exc}"
+                    _LOG.exception("%s restore reconciliation failed",self.symbol)
+                    adapter._record("重启对账失败",str(exc))
 
     def _reconcile_demo_flat(self, *, restoring=False):
         """A local strategy position cannot outlive a confirmed flat Demo account."""
@@ -841,6 +915,38 @@ class LiveEngine:
             self._check_labels()
         return h1_tick - 1
 
+    def _shadow_owner(self):
+        from .demo_fills import owner_for
+        a = self.execution_adapter
+        if self.source=="binance" and a.enabled and a.config.mode=="demo" and demo_reverse.bound(self):
+            return owner_for("demo",a.config.api_key)
+        return None
+
+    def _shadow_tick(self):
+        if self.paused or not self.author_shadow or self.switch_req:
+            return
+        try:
+            owner=self._shadow_owner()
+            if not owner or getattr(self._feed,"backend","")=="binance_spot_proxy":
+                return
+            frame=self.m15
+            if frame is None or self.h1 is None or len(frame)<C.WARMUP_BARS:
+                return
+            from . import shadow
+            stamp=int(frame.time.iloc[-1])
+            if shadow.due(self.symbol,self.interval,owner,stamp):
+                context=self._market_context(frame.tail(C.CONTEXT_BARS))
+                shadow.offer(self.symbol,self.interval,frame,self.h1,context,self.orderflow_on,owner)
+        except Exception as exc:
+            _LOG.warning("影子策略未排入本轮 (%s)",type(exc).__name__)
+
+    def shadow_status(self):
+        from . import shadow, demo_fills
+        owner=self._shadow_owner()
+        view=shadow.report(self.symbol,self.interval,owner,demo_fills.DB) if owner else {}
+        return dict(symbol=self.symbol,interval=self.interval,enabled=self.author_shadow,eligible=bool(owner),
+                    paused=self.paused,reverse_close=self.reverse_close,early_wake=self.early_wake,**view)
+
     def _poll_loop(self):
         h1_tick = 0
         while not self._stop_event.is_set():
@@ -848,10 +954,15 @@ class LiveEngine:
             try:
                 self._apply_switch()
                 if self.m15 is None:
-                    self._bootstrap()
+                    self._restoring=True
+                    try:
+                        self._bootstrap()
+                    finally:
+                        self._restoring=False
                     h1_tick = 2 if self.source == "tradingview" else 20
                     continue
                 h1_tick = self._poll_market(h1_tick)
+                self._shadow_tick()
             except Exception as e:
                 name = _SOURCE_NAMES[self.source]
                 with self.lock:
@@ -901,13 +1012,25 @@ class LiveEngine:
                 self._stop_event.wait(20)
 
     def _worker_step(self):
-        if self.m15 is None or self.switch_req:
+        if getattr(self,"_restoring",False) or self.m15 is None or self.switch_req:
             return 1
         if getattr(self, '_save_failed', False):
             with self.lock:
                 self._save_active()
-        if self._reconcile_demo_flat():
+        if not demo_reverse.busy(self) and self._reconcile_demo_flat():
             return 0
+        if fill_basis.resume(self):
+            return 3
+        reverse_delay = demo_reverse.step(self)
+        if reverse_delay is not None:
+            return reverse_delay
+        current = self.runner.state.position if self.runner and not self.runner.done else None
+        if current and fill_basis.active(self) and not current.venue_qty:
+            # Never manage an exchange position using the plan price or a pre-fill high/low.
+            fill_basis.restore(self)
+            if not self.runner.state.position.venue_qty:
+                return 3
+        fill_basis.review(self)
         if self.paused:
             self._decision_requested = False
             adapter = getattr(self, 'execution_adapter', None)
@@ -949,8 +1072,10 @@ class LiveEngine:
             else:
                 execution_bar = self._observe_after_order(df.iloc[j]) if self._order_window else None
         passive = j <= getattr(self, '_offline_end', -1)
+        if self.runner.state.position and fill_basis.active(self):
+            execution_bar = fill_basis.quote_bar(self, df.iloc[j])
         self.runner.feed(df, j, execution_bar=execution_bar, passive=passive,
-                         already_filled=already_filled, wake_on_breakout=True)
+                         already_filled=already_filled, wake_on_breakout=getattr(self,"early_wake",True))
         with self.lock:
             self._order_window = None
             if getattr(self, '_intrabar_fill', None) is not None and self._intrabar_fill['time'] <= bar_t:
@@ -1123,6 +1248,11 @@ class LiveEngine:
 
     def _check_live_execution(self, df) -> bool:
         """盘中实时检测挂单成交与止盈止损结算（不等当前未收盘 K 线结束）。"""
+        observed=self.runner
+        sample=None
+        if (observed and not observed.done and observed.state.position and fill_basis.active(self)
+                and getattr(self,"forming",None) and not self.queue):
+            sample=fill_basis.quote_bar(self,dict(self.forming))
         with self.lock:
             r = self.runner
             fm = dict(self.forming) if getattr(self, 'forming', None) else None
@@ -1143,6 +1273,8 @@ class LiveEngine:
             last_idx = len(df) - 1
             changed = False
             if st.position is None and st.pending is not None:
+                if self.paused:
+                    return False
                 ow = getattr(self, '_order_window', None)
                 if ow is not None and ow['time'] == fm_t:
                     fill_bar = dict(ow['bar']) if ow.get('bar') is not None else None
@@ -1161,7 +1293,7 @@ class LiveEngine:
                 self._save_active()
             elif st.position is not None:
                 ifill = getattr(self, '_intrabar_fill', None)
-                if ifill is not None and ifill['time'] == fm_t:
+                if sample is None and ifill is not None and ifill['time'] == fm_t:
                     exit_bar = self._observe_window(ifill, fm)
                     if exit_bar is None:
                         return False
@@ -1169,6 +1301,10 @@ class LiveEngine:
                     exit_bar = fm
                 ow = getattr(self, '_order_window', None)
                 allow_exit_order = not (ow is not None and ow['time'] == fm_t and ow.get('bar') is None)
+                if fill_basis.active(self) and st.position.venue_qty:
+                    if r is not observed or not sample or sample["time"]!=fm_t:
+                        return False
+                    exit_bar=sample
                 changed = r.check_live_exit(last_idx, exit_bar, allow_exit_order=allow_exit_order)
                 if not changed:
                     return False
@@ -1261,6 +1397,16 @@ class LiveEngine:
         finally:
             self._set_busy(False)
 
+    def _demo_risk_config(self):
+        adapter = getattr(self, "execution_adapter", None)
+        if adapter and adapter.enabled and adapter.config.mode == "demo" and self.source == "binance":
+            return adapter.config
+        return None
+
+    def _demo_entry_guard(self, entry, stop):
+        cfg = self._demo_risk_config()
+        return cfg.stop_distance_error(entry, stop) if cfg else ""
+
     def _prepare_ai(self, df, last_idx: int):
         """建好 AIDecider + runner（开局 plan 之前）。调用方已持锁或在单线程里。"""
         self._order_window = None
@@ -1277,10 +1423,14 @@ class LiveEngine:
         self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
         self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
         self.ai.stream_end = self._flush_stream
+        self.ai.demo_risk_config = self._demo_risk_config
+        self.ai.demo_reversal = lambda: demo_reverse.enabled(self)
         self.ai.market_provider = self._market_context
         self.ai.flow_enabled = lambda: bool(self.orderflow_on)
         # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
         self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False)
+        self.runner.entry_guard = self._demo_entry_guard
+        self.runner.await_exchange = lambda: fill_basis.active(self)
 
     def _new_episode_at(self, df, last_idx: int):
         """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
@@ -1309,6 +1459,9 @@ class LiveEngine:
         if not s:
             return
         self.share_telemetry = s.get("share_telemetry") is True
+        for key in SWITCHES:
+            setattr(self,key,s.get(key,True) is True)
+        self.reverse_since=float(s.get("reverse_since",0))
         self.orderflow_on = bool(s.get("orderflow", self.orderflow_on))
         self.heat_ai_on = bool(s.get("heat_ai", self.heat_ai_on))
         url = s.get("feishu_webhook_url")
@@ -1328,6 +1481,8 @@ class LiveEngine:
         if not self.settings_path:
             return True
         data = {"symbol": self.symbol, "interval": self.interval, "source": self.source,
+                **{k:getattr(self,k,True) for k in SWITCHES},
+                "reverse_since":getattr(self,"reverse_since",0),
                 "share_telemetry": self.share_telemetry, "orderflow": self.orderflow_on, "heat_ai": self.heat_ai_on,
                 "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
                 "cards_per_side": C.CARDS_PER_SIDE, "feishu_webhook_url": self.feishu_webhook_url}
@@ -1352,6 +1507,7 @@ class LiveEngine:
             "sources": SOURCES,
             "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
             "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
+            **{k:getattr(self,k,True) for k in SWITCHES},
             "share_telemetry": getattr(self,"share_telemetry",False),
             "orderflow": self.orderflow_on,
             "heat_ai": self.heat_ai_on,
@@ -1366,10 +1522,15 @@ class LiveEngine:
         return _send_feishu_text(url, "【飞书通知测试】Self-Evolving Trader 测试消息。此消息不是交易信号。")
 
     def set_config(self, body: dict) -> dict:
+        if any(k in body for k in ("symbol","source","interval")) and demo_reverse.busy(self):
+            return {"ok":False,"error":"反向委托对账中，请在完成后切换品种"}
         changed = []
         url = body.get("feishu_webhook_url", "")
         if not isinstance(url, str) or (url.strip() and not _FEISHU_URL.fullmatch(url.strip())):
             return {"ok": False, "error": "请填写飞书自定义机器人的 HTTPS Webhook URL"}
+        for k in SWITCHES:
+            if k in body and type(body[k]) is not bool:
+                return {"ok":False,"error":"开关值无效"}
         previous_heat_ai = self.heat_ai_on
         try:
             if "atr_mult" in body:
@@ -1407,11 +1568,22 @@ class LiveEngine:
             changed.append("行情设置（已请求模拟决策，暂停、跳过或本根已处理时不重复执行）" if analyze_now else "行情设置")
         with self.lock:
             previous_url = self.feishu_webhook_url
+            previous_switches = {k:getattr(self,k,True) for k in SWITCHES}
+            old_since = getattr(self,"reverse_since",0)
+            for k in SWITCHES:
+                if k in body and body[k]!=previous_switches[k]:
+                    setattr(self,k,body[k])
+                    if k=="reverse_close":
+                        self.reverse_since=time.time()
+                    changed.append(SWITCHES[k])
             if "feishu_webhook_url" in body:
                 self.feishu_webhook_url = url.strip()
                 changed.append("飞书通知")
             if changed and not self._save_settings():
                 self.feishu_webhook_url = previous_url
+                self.reverse_since=old_since
+                for k,v in previous_switches.items():
+                    setattr(self,k,v)
                 self.heat_ai_on = previous_heat_ai
                 return {"ok": False, "error": "设置未能存盘"}
         return {"ok": True, "changed": changed, "config": self.get_config()}
@@ -1757,7 +1929,7 @@ class LiveEngine:
             return _pos(st.position, self.price, st.risk), pend, False
         if st.pending is None:
             return None, None, False
-        if self.forming and not self.queue and not self.ai_busy:
+        if self.forming and not self.queue and not self.ai_busy and not fill_basis.active(self):
             from sim.engine import _fill_pending, Position
             o = st.pending
             bar = self.forming
@@ -1821,14 +1993,14 @@ class LiveEngine:
 def _pos(p, price, risk) -> dict:
     d = dataclasses.asdict(p)
     if price is not None and risk:
-        d["float_R"] = round(((price - p.entry) if p.side == "buy" else (p.entry - price)) / risk, 3)
+        d["float_R"] = round(((price - p.entry) if p.side == "buy" else (p.entry - price)) * (1-p.exit_fraction) / risk + (p.realized_R if p.venue_qty else 0), 3)
     d["risk"] = risk
     return d
 
 
 def _tp1_step(pos: dict, eid: str, fallback_t, *, offline: bool = False) -> dict | None:
     """构造 TP1 平半仓的前端展示步（供主图标记与时间线复用）。"""
-    tp1 = pos.get("tp1")
+    tp1 = pos.get("partial_price") or pos.get("tp1")
     tp2 = pos.get("tp2")
     if not tp1 or (tp2 is not None and tp2 == tp1):
         return None
@@ -1839,7 +2011,7 @@ def _tp1_step(pos: dict, eid: str, fallback_t, *, offline: bool = False) -> dict
     sl = pos.get("sl")
     entry = pos.get("entry")
     settled_at = pos.get("tp1_settled_at")
-    r_txt = f"（已锁 +{realized:.2f}R）" if realized > 0 else ""
+    r_txt = f"（已锁 +{realized:.2f}R）" if realized > 0 else f"（已实现 {realized:.3f}R）"
     sl_txt = f"{float(sl):g}" if sl else "原止损"
     tp2_txt = f"{float(tp2):g}" if tp2 else "—"
     moved_be = bool(C.TP1_BREAKEVEN and sl is not None and entry is not None and abs(float(sl) - float(entry)) <= 1e-9)
@@ -1850,7 +2022,7 @@ def _tp1_step(pos: dict, eid: str, fallback_t, *, offline: bool = False) -> dict
         "intrabar": bool(settled_at), "settled_at": settled_at,
         "entry": None, "sl": sl, "tp1": tp1, "tp2": tp2, "realized_R": realized,
         "cycle": None,
-        "reason": f"触及 TP1 {float(tp1):g} 自动平半仓{r_txt}，{sl_desc}持有至 TP2 {tp2_txt}。",
+        "reason": f"减仓成交价 {float(tp1):g}{r_txt}，{sl_desc}持有至 TP2 {tp2_txt}。",
         "t": t, "ep": eid, "filled_at": None, "exit": tp1, "outcome": "TP1平半仓",
     }
 

@@ -20,10 +20,14 @@
     if (!cell || !data?.configured) return;
     const account=data.account;
     const useQuote=quote?.configured && quote.mode===data.mode && quote.as_of >= (account?.as_of || 0);
-    const value=useQuote ? quote.pnl : account?.balance?.totalUnrealizedProfit;
+    const floating=useQuote ? quote.pnl : account?.balance?.totalUnrealizedProfit;
+    const booked=useQuote ? quote.booked : (account?.positions||[]).reduce((s,p)=>s+(p.booked||0),0);
+    const unmatched=useQuote ? quote.unmatched : account?.positions?.some(p=>p.booked==null);
+    const value=floating==null?null:Number(floating)+(booked||0);
+    cell.querySelector('small').textContent=value==null?'':'浮动 '+amt(floating)+' · 已实现 '+amt(booked)+'（费前）'+(unmatched?' 部分仓位仅含浮动':'');
     const at=useQuote ? quote.as_of : account?.as_of;
     const delayed=quoteFailed || (useQuote ? quote.delayed : data.account_error) || Date.now()-at>15000;
-    cell.querySelector('span').textContent='浮动盈亏'+(at ? ' · '+when(at) : '')+(delayed && at ? '（延迟）' : '');
+    cell.querySelector('span').textContent='持仓综合盈亏'+(at ? ' · '+when(at) : '')+(delayed && at ? '（延迟）' : '');
     const b=cell.querySelector('b');
     b.textContent=amt(value);
     b.className=value>0?'asset-up':value<0?'asset-down':'';
@@ -50,7 +54,7 @@
     strip.querySelector('.asset-mode').textContent=data.mode==='live'?'实盘':'Demo';
     strip.querySelector('.asset-overview').innerHTML =
       metric('账户权益',amt(a.totalMarginBalance)) + metric('可用余额',amt(a.availableBalance)) +
-      ('<div class="asset-metric" data-float><span>浮动盈亏</span><b>—</b></div>') + metric('当前持仓',data.account?`${data.account.positions.length} 项`:'—') +
+      ('<div class="asset-metric" data-float><span>持仓综合盈亏</span><b>—</b><small style="display:block;white-space:normal"></small></div>') + metric('当前持仓',data.account?`${data.account.positions.length} 项`:'—') +
       metric(month.complete?'本月净收益':'本月已覆盖收益',shownPnl(month),month.net) +
       metric(year.complete?'本年净收益':'本年已覆盖收益',shownPnl(year),year.net);
     const note=failed||data.account_error||data.income_error?'部分数据暂未同步，显示最近结果':
@@ -94,8 +98,8 @@
       ${metric('项目成交订单',x?.orders??'—')}${metric('项目平仓订单',x?.closing_orders??'—')}${metric('项目平仓单胜率',scoped(pnl,'project'))}</div>
       <p class="asset-status">收益以 USDT 计，排除划转。${!data.income_as_of?'流水同步中。':`${pnl.complete?'覆盖所选期间':'期间流水未完全覆盖'}，本地连续覆盖自 ${date(data.coverage_start)} 至 ${date(data.income_as_of)}。`}
       ${pnl.other_assets.length?`另有 ${esc(pnl.other_assets.join('、'))} 流水未折算。`:''}</p>
-      ${x?`<p class="asset-status">胜率按已同步的当前账户项目平仓单计，含部分止盈。同一订单多次成交计一单，按扣除该单 USDT 手续费后的结果判胜负。盈利 ${x.wins} · 亏损 ${x.losses} · 持平 ${x.flat}${x.excluded?` · 未计 ${x.excluded}`:''}。${data.project_sync_warning?'成交同步有历史异常，请与币安订单核对。':''}</p>`:''}
-      <h3>当前持仓</h3>${positions.length?`<div class="asset-table"><table><thead><tr><th>品种</th><th>方向</th><th>数量</th><th>入场价</th><th>标记价</th><th>浮动盈亏</th></tr></thead><tbody>${positions.map(p=>`<tr><td>${esc(p.symbol)}</td><td>${p.side==='long'?'多':'空'}</td><td>${p.quantity}</td><td>${amt(p.entry)}</td><td>${amt(p.mark)}</td><td class="${p.pnl>=0?'asset-up':'asset-down'}">${amt(p.pnl)}</td></tr>`).join('')}</tbody></table></div>`:data.account?'所选范围暂无持仓':'正在读取账户持仓'}`;
+      ${x?`<p class="asset-status">胜率按已同步的当前账户项目平仓单计，含分批减仓。同一订单多次成交计一单，按扣除该单 USDT 手续费后的结果判胜负。盈利 ${x.wins} · 亏损 ${x.losses} · 持平 ${x.flat}${x.excluded?` · 未计 ${x.excluded}`:''}。${data.project_sync_warning?'成交同步有历史异常，请与币安订单核对。':''}</p>`:''}
+      <h3>当前持仓</h3>${positions.length?`<div class="asset-table"><table><thead><tr><th>品种</th><th>方向</th><th>数量</th><th>入场价</th><th>标记价</th><th>剩仓浮动</th><th>本仓已实现（费前）</th><th>综合盈亏</th></tr></thead><tbody>${positions.map(p=>`<tr><td>${esc(p.symbol)}</td><td>${p.side==='long'?'多':'空'}</td><td>${p.quantity}</td><td>${amt(p.entry)}</td><td>${amt(p.mark)}</td><td class="${p.pnl>=0?'asset-up':'asset-down'}">${amt(p.pnl)}</td><td>${p.booked==null?'未匹配':amt(p.booked)}</td><td class="${p.pnl+(p.booked||0)>=0?'asset-up':'asset-down'}">${amt(p.pnl+(p.booked||0))}</td></tr>`).join('')}</tbody></table></div>`:data.account?'所选范围暂无持仓':'正在读取账户持仓'}`;
   }
   async function refresh() {
     if (busy) return;

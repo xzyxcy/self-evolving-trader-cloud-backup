@@ -65,6 +65,39 @@ def _state(d):
                         Position(**d['position']) if d['position'] else None, d['risk'])
 
 
+def recover_pending(r, frame, cursor, interval):
+    """Recover creation from the applied decision, never refresh an old order's TTL."""
+    from sim import config as C
+    from sim.engine import _snap, BarDecision
+    o = r.state.pending
+    limit = C.max_pending_bars_for(interval)
+    if not o or r.state.position or not limit or not r.ep:
+        return
+    times = frame.time
+    stamp = o.placed_time
+    if stamp is None:
+        for step in reversed(r.ep.steps):
+            dec = step.get("decision") or {}
+            if dec.get("action") in ("cancel", "filled") and step.get("extra",{}).get("applied",True):
+                break
+            if dec.get("action") != "place_"+o.kind or not (step.get("extra") or {}).get("applied"):
+                continue
+            if dec.get("side") == o.side and dec.get("entry")==o.entry:
+                stamp = step.get("t")
+            break
+        if stamp is None and o.placed_bar is not None and 0 <= o.placed_bar < len(times):
+            stamp = int(times.iloc[o.placed_bar])
+    if stamp is not None and stamp in times.values:
+        idx = int(times.searchsorted(stamp))
+        if len(times)-1-idx < limit:
+            o.placed_bar, o.placed_time = idx, int(stamp)
+            return
+    r.state.pending = None
+    r.ep.steps.append(_snap(len(frame)-1,frame.iloc[-1],r.state,
+        BarDecision("cancel",reason="恢复时撤销超期或创建时间不可验证的本地挂单"),
+        extra={"auto_expire":True,"applied":True,"restored":True,"expired_order":asdict(o)}))
+
+
 def restore(engine, path, fresh):
     with gzip.open(path, 'rt', encoding='utf-8') as f:
         data = json.load(f)
@@ -83,7 +116,17 @@ def restore(engine, path, fresh):
     if not fresh.time.is_monotonic_increasing or not fresh.time.is_unique:
         raise ValueError('行情时间重复或乱序')
     newer = fresh[fresh.time > cursor]
-    if not data['runner']['done']:
+    # While Binance owns a submitted reversal, recover it by its client ID
+    # before replaying any bars. A long outage can exceed the feed lookback.
+    from . import demo_reverse
+    venue_recovery = False
+    if demo_reverse.busy(engine):
+        journal = json.loads(demo_reverse.path(engine).read_text())
+        venue_recovery = (journal["symbol"] == engine.symbol and
+                          episode_id in (journal["old"], journal.get("new")) and
+                          journal["stage"] in ("close_sent","archive","prepare","entry_sent","emergency_sent") and
+                          int(fresh.time.iloc[-1]) >= cursor)
+    if not data['runner']['done'] and not venue_recovery:
         if int(fresh.time.iloc[-1]) < cursor or (cursor not in fresh.time.values and
                 int(fresh.time.iloc[0]) != cursor + engine.tf_sec):
             raise ValueError('停机期间的行情未覆盖上次收盘，已保护原局，不能跳过缺失行情')
@@ -99,6 +142,10 @@ def restore(engine, path, fresh):
     r.state, r.plan = _state(data['state']), ZonePlan(**data['plan'])
     r.costs = ExecutionCosts(**data['costs'])
     r.ep = Episode(**data['ep']) if data['ep'] else None
+    if not venue_recovery and not r.done:
+        # A venue order has its own GTD/recovery journal. A local intent which
+        # aged out during downtime must never first match a historical high/low.
+        recover_pending(r, merged if engine.source=="binance" else old, cursor, engine.interval)
     if r.ep and r.ep.episode_id != r.episode_id:
         raise ValueError('模拟局编号不一致')
     r._reviews = [(offset, r.ep.steps[n], _state(before), _state(after))
