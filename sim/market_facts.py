@@ -61,7 +61,7 @@ def compute_market_facts(ctx: pd.DataFrame, htf: pd.DataFrame | None = None) -> 
     highs = [_finite(v) for v in ctx["high"].tolist()] if "high" in ctx.columns else []
     lows = [_finite(v) for v in ctx["low"].tolist()] if "low" in ctx.columns else []
     closes = [_finite(v) for v in ctx["close"].tolist()] if "close" in ctx.columns else []
-    if not closes or closes[-1] is None or highs[-1] is None or lows[-1] is None:
+    if not highs or not lows or not closes or closes[-1] is None or highs[-1] is None or lows[-1] is None:
         return facts
 
     n = len(ctx)
@@ -258,7 +258,9 @@ def check_entry_guardrails(
     if action not in ("place_stop", "place_limit") or side not in ("buy", "sell"):
         return []
     if not facts or not facts.get("valid"):
-        return []
+        return ["缺少有效主图行情，暂停新开仓"]
+    if C.GUARD_REQUIRE_HTF_EMA and not facts.get("htf_available"):
+        return ["缺少已收盘大周期行情，暂停新开仓"]
 
     violations: list[str] = []
 

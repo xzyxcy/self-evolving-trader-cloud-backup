@@ -20,6 +20,9 @@ def setup(env,monkeypatch,tmp_path):
     monkeypatch.setattr(rev,"bound",lambda eng: eng.execution_adapter.config.mode=="demo")
     a._tag=lambda eid: eid[-4:]
     e.execution_adapter=a
+    # This fixture uses a synthetic spot tape and an offline mocked exchange.
+    e._review_entry=Mock(return_value="")
+    e._entry_cost={"taker":4.0}
     monkeypatch.setattr(rev,"enabled",lambda eng: eng.execution_adapter.config.mode=="demo")
     monkeypatch.setattr(key_rotation,"verify",lambda *args:(10,"2",123,"old"))
     monkeypatch.setattr(key_rotation,"stops",lambda *args:[])
@@ -179,3 +182,12 @@ def test_demo_cancel_string_success_and_delayed_parent(setup):
     rev.step(e)
     ex._request.assert_called_with("GET","/fapi/v1/algoOrder",{"algoId":101},signed=True)
     assert rev.busy(e) and ex.place_algo_order.call_count==1
+
+def test_price_review_refusal_after_confirmed_close(setup):
+    e,a,ex=setup
+    e._review_entry.return_value="stale"
+    for i in range(4): rev.step(e)
+    assert ex.place_order.call_count==1 and ex.place_order.call_args.kwargs['reduceOnly']=='true'
+    ex.place_algo_order.assert_not_called()
+    ex.set_leverage.assert_not_called()
+    assert not rev.busy(e)

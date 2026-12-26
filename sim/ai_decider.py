@@ -427,6 +427,20 @@ class AIDecider:
         tp2 = _f(d.get("tp2"))
         reason = str(d.get("reason", ""))
 
+        def final_check():
+            check=getattr(self,"entry_screen",None)
+            if not check:
+                return ""
+            from . import rules
+            if not math.isfinite(atr) or atr<=0 or abs(tp1-entry)+1e-10 < max(3.,C.MIN_TP1_ATR)*atr:
+                return "第一目标不足最低 ATR 距离或 ATR 缺失"
+            try:
+                stop,first,last=rules.enforce(side,entry,sl,tp1,tp2,atr=atr,cycle=norm_cycle)
+            except rules.RuleError as exc:
+                return str(exc)
+            return check(side,action.removeprefix("place_"),entry,stop,first,last,norm_cycle,atr,
+                         stamp=int(ctx.time.iloc[-1]))
+
         # 程序级硬拦截：仅对空仓开新单生效，拦截后自动转为 hold 并记录清晰原因
         if state.position is None and action in ("place_stop", "place_limit"):
             rt_cost_bps = 2.0 * (C.SPREAD_BPS / 2.0 + C.SLIPPAGE_BPS + C.COMMISSION_BPS)
@@ -437,6 +451,8 @@ class AIDecider:
                 prev_was_range=new_prev_was_range,
                 cost_bps_roundtrip=rt_cost_bps,
             )
+            if not violations and (why:=final_check()):
+                violations.append(why)
             if violations:
                 self.last_trace["guardrail_blocked"] = violations
                 orig_action = action
@@ -465,6 +481,8 @@ class AIDecider:
                             sl, tp1, tp2 = rules.enforce(side, entry, sl, tp1, tp2, atr=atr, cycle=norm_cycle)
                         except rules.RuleError as err:
                             blocked.append(str(err))
+                    if not blocked and (why:=final_check()):
+                        blocked.append(why)
                     self.last_trace["demo_reverse"] = dict(
                         side=side, kind=action.removeprefix("place_"), blocked="；".join(blocked),
                         entry=entry if not blocked else 0, sl=sl if not blocked else 0,

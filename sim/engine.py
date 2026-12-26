@@ -65,6 +65,8 @@ class Order:
     tp2: float
     placed_bar: int | None = None  # 下单所在 K 线下标，用于挂单超时自动撤单
     placed_time: int | None = None
+    signal_atr: float = 0.
+    signal_cycle: str = ""
 
 @dataclass
 class Position:
@@ -84,6 +86,8 @@ class Position:
     venue_sl: float = 0.0
     reviewed_basis: bool = False
     entry_kind: str = ""
+    signal_atr: float = 0.
+    signal_cycle: str = ""
     waiting_receipt: dict | None = None
     tp1_t: int | None = None          # TP1 平半仓所在 K 线开盘时间戳
     tp1_settled_at: int | None = None # 盘中实时触发 TP1 平半仓的时间戳
@@ -588,7 +592,8 @@ class EpisodeRunner:
             return False
         o = st.pending
         st.risk = abs(o.entry - o.sl)
-        st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk, entry_kind=o.kind)
+        st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk, entry_kind=o.kind,
+                               signal_atr=o.signal_atr, signal_cycle=o.signal_cycle)
         st.pending = None
         now_ts = int(_time.time())
         fill = _snap(j, bar, st, BarDecision("filled"),
@@ -787,7 +792,8 @@ class EpisodeRunner:
         if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):
             o = st.pending
             st.risk = abs(o.entry - o.sl)
-            st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk, entry_kind=o.kind)
+            st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk, entry_kind=o.kind,
+                                   signal_atr=o.signal_atr, signal_cycle=o.signal_cycle)
             st.pending = None
             fill = _snap(j, bar, st, BarDecision("filled"), extra={"filled_at": o.entry})
             self.ep.steps.append(fill)
@@ -952,6 +958,11 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *,
             dec.reason = f"[规则拒单] {exc}。" + dec.reason
             return  # 非法下单 -> 当作不动
         error = entry_guard(dec.entry, sl) if entry_guard else ""
+        if entry_guard and not error:
+            if not math.isfinite(atr) or atr<=0:
+                error="无法核实入场 ATR"
+            elif min(abs(dec.tp1-dec.entry),abs(tp1-dec.entry))+1e-10 < max(3.,C.MIN_TP1_ATR)*atr:
+                error="第一目标不足最低 ATR 距离"
         if error:
             dec.reason = f"[入场风控] 入场 {dec.entry:g}、止损 {sl:g}：{error}。" + dec.reason
             dec.action, dec.side = "hold", ""
@@ -959,7 +970,8 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *,
             return
         dec.sl, dec.tp1, dec.tp2 = sl, tp1, tp2  # 回写，便于落盘记录修正后的值
         kind = "stop" if a == "place_stop" else "limit"
-        state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2, placed_bar=bar_index)
+        state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2, placed_bar=bar_index,
+                              signal_atr=atr,signal_cycle=dec.cycle)
     elif a in ("place_stop", "place_limit") and state.position is not None:
         if not C.ALLOW_REVERSE_EXIT:
             dec.sl = dec.tp1 = dec.tp2 = 0.0

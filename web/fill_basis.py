@@ -262,6 +262,10 @@ def review(e):
             if (sign*(target-p.entry)<minimum and not p.half_closed or sign*(last-target)<0
                     or sign*((last if p.half_closed else target)-quote)<=0):
                 raise ValueError()
+            if not p.half_closed and p.signal_cycle=="震荡区间":
+                edge=float(e.m15.high.tail(20).max() if sign==1 else e.m15.low.tail(20).min())
+                if not math.isfinite(edge) or sign*(target-edge)>0:
+                    raise ValueError()
             if sign*(sl-p.sl)<0 or sign*(quote-sl)<=0 or (not p.half_closed and sign*(p.entry-sl)<=0):
                 raise ValueError()
             if sign*(sl-p.sl)>0:

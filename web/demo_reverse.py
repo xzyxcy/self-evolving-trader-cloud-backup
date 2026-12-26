@@ -163,6 +163,9 @@ def create_pending(e,j):
     r=e.runner
     if r.episode_id!=j["new"]:
         raise RiskBlocked("反向新局编号发生变化")
+    if 'fee_bps' in j:
+        from sim.engine import ExecutionCosts
+        r.costs=ExecutionCosts(commission=j['fee_bps'])
     r.plan=ZonePlan(j["cycle"],max(j["tp1"],j["sl"]),min(j["tp1"],j["sl"]),"Demo 反向信号")
     r.active=r.engaged=True
     r._make_ep(i,int(df.time.iloc[i]),j["atr"])
@@ -203,6 +206,11 @@ def submit(e,j,a,ex):
         direction=1 if j["side"]=="buy" else -1
         if direction*(entry-float(stop))<=0 or direction*(j["tp1"]-entry)<C.MIN_TP1_ATR*j["atr"]:
             raise RiskBlocked("价格精度调整后止损或第一目标未通过校验")
+        reason=e._review_entry(j["side"],j["kind"],entry,float(stop),j["tp1"],j["tp2"],
+                               j["cycle"],j["atr"],stamp=j["t"])
+        if reason:
+            raise RiskBlocked(reason)
+        j['fee_bps']=e._entry_cost["taker"]
         qty=ex.quantity_for_risk(entry,float(stop),equity,atr=j["atr"])
         ex.set_leverage()
     except RiskBlocked as exc:
@@ -280,7 +288,8 @@ def monitor(e,j,a,ex):
     r.state.pending=None
     r.state.risk=abs(price-j["sl"])
     from .fill_basis import update_entry
-    r.state.position=Position(j["side"],j["entry"],j["sl"],j["tp1"],j["tp2"],initial_risk=r.state.risk)
+    r.state.position=Position(j["side"],j["entry"],j["sl"],j["tp1"],j["tp2"],initial_risk=r.state.risk,
+                              signal_atr=j["atr"],signal_cycle=j["cycle"],entry_kind=j["kind"])
     update_entry(r.state.position,price,float(filled))
     t=int(order.get("updateTime") or time.time()*1000)//1000
     e.queue.clear()

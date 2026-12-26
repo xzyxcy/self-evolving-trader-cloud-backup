@@ -140,7 +140,9 @@ def restore(engine, path, fresh):
         setattr(r, k, data['runner'][k])
     r.reviewed_zones = set(data.get('reviewed_zones', ()))  # 兼容旧存档
     r.state, r.plan = _state(data['state']), ZonePlan(**data['plan'])
-    r.costs = ExecutionCosts(**data['costs'])
+    saved=ExecutionCosts(**data['costs'])
+    if saved.commission or not r.costs.commission:
+        r.costs=saved
     r.ep = Episode(**data['ep']) if data['ep'] else None
     if not venue_recovery and not r.done:
         # A venue order has its own GTD/recovery journal. A local intent which

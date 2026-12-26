@@ -691,6 +691,8 @@ class ExecutionAdapter:
                 entry = float(px)
                 if (entry-stop)*(1 if position["side"]=="buy" else -1)<=0:
                     raise UnfilledLimit("按最小变动价取整后止损不再有效，已放弃入场")
+            if getattr(self,"before_entry",None):
+                self.before_entry(position,entry)
             atr = position.get("atr")
             quantity = (ex.quantity_for_risk(entry, stop, checks["equity"], atr=atr)
                         if atr is not None else ex.quantity_for_risk(entry, stop, checks["equity"]))

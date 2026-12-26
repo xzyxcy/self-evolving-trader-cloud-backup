@@ -28,7 +28,7 @@ from sim.ai_decider import AIDecider
 from sim.chart_data import _chart_data
 from . import binance_feed as F
 from . import binance_spot as SPOT
-from . import demo_reverse, fill_basis
+from . import demo_reverse, fill_basis, entry_check
 from .binance_executor import UnfilledLimit
 from .binance_executor import ExecutionAdapter, ExecutorConfig, BinanceExecutor, _ACCOUNT_LOCK
 from . import trading_config
@@ -1399,9 +1399,19 @@ class LiveEngine:
 
     def _demo_risk_config(self):
         adapter = getattr(self, "execution_adapter", None)
-        if adapter and adapter.enabled and adapter.config.mode == "demo" and self.source == "binance":
+        if adapter and adapter.enabled and adapter.config.mode in ("demo","live") and self.source == "binance":
             return adapter.config
         return None
+
+    def _review_entry(self,*args,**kwargs):
+        return entry_check.screen(self,*args,**kwargs)
+
+    def _before_entry(self,pos,price):
+        error=self._review_entry(pos["side"],pos["entry_kind"],price,pos["sl"],pos["tp1"],
+                                 pos["tp2"],pos["signal_cycle"],pos["signal_atr"],sending=True)
+        if error:
+            raise UnfilledLimit("[入场复核] "+error)
+        entry_check.apply_cost(self)
 
     def _demo_entry_guard(self, entry, stop):
         cfg = self._demo_risk_config()
@@ -1423,13 +1433,21 @@ class LiveEngine:
         self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
         self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
         self.ai.stream_end = self._flush_stream
+        self._entry_cost=None
+        if self.source=="binance":
+            self.ai.entry_screen=self._review_entry
+        if getattr(self,"execution_adapter",None) is not None:
+            self.execution_adapter.before_entry=self._before_entry
         self.ai.demo_risk_config = self._demo_risk_config
         self.ai.demo_reversal = lambda: demo_reverse.enabled(self)
         self.ai.market_provider = self._market_context
         self.ai.flow_enabled = lambda: bool(self.orderflow_on)
         # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
         self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False)
-        self.runner.entry_guard = self._demo_entry_guard
+        self.runner.entry_guard = self._demo_entry_guard if self.source=="binance" else None
+        if self._demo_risk_config():
+            # Non-zero fallback for pre-upgrade positions without a recorded fee.
+            self.runner.costs=entry_check.ExecutionCosts(commission=4.)
         self.runner.await_exchange = lambda: fill_basis.active(self)
 
     def _new_episode_at(self, df, last_idx: int):
@@ -1718,6 +1736,7 @@ class LiveEngine:
             return
         with self.lock:
             df = self.m15
+        entry_check.settled_cost(self,r)
         d = dataclasses.asdict(ep)
         d["symbol"] = self.symbol
         usage = self.ai.usage if self.ai else {}
