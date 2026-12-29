@@ -163,12 +163,20 @@ class FakeExecutor:
         self.calls.append(("cancel_all",))
 
 
-def test_adapter_reconcile_open_partial_and_close():
+def test_adapter_reconcile_open_partial_and_close(monkeypatch):
     cfg = ExecutorConfig(mode="demo", api_key="key", api_secret="secret")
     adapter = DemoExecutionAdapter(cfg)
     fake = FakeExecutor()
     adapter.executor = fake
-    pos = {"side": "buy", "entry": 100.0, "sl": 95.0, "tp1": 105.0,
+    import time
+    from web import binance_feed
+    fake.config=cfg
+    fake.symbol=cfg.symbol
+    def snapshot(url,params,timeout):
+        return httpx.Response(200,json=dict(symbol=cfg.symbol,time=time.time()*1000,
+                                            bidPrice="100",askPrice="100.01"))
+    monkeypatch.setattr(binance_feed._client,"get",snapshot)
+    pos = {"signal_atr":1., "side": "buy", "entry": 100.0, "sl": 95.0, "tp1": 105.0,
            "tp2": 110.0, "half_closed": False}
     adapter.reconcile(None, pos, False, False, "ep1")
     assert fake.amount == pytest.approx(0.01)
@@ -276,14 +284,15 @@ def test_adapter_is_safe_without_credentials():
     assert adapter.status()["last_action"] == "未执行"
 
 
-def test_perpetual_feed_falls_back_to_official_spot_data(monkeypatch):
+def test_perpetual_feed_never_falls_back_to_spot(monkeypatch):
     from web import live
 
     feed = live._BinancePerpFeed()
     monkeypatch.setattr(live.F, "klines", lambda *args: (_ for _ in ()).throw(RuntimeError("fapi down")))
     monkeypatch.setattr(live.SPOT, "klines", lambda *args: ("spot-bars", None))
-    assert feed.klines("BTCUSDT", "15m", 10) == ("spot-bars", None)
-    assert feed.backend == "binance_spot_proxy"
+    with pytest.raises(RuntimeError,match="fapi down"):
+        feed.klines("BTCUSDT", "15m", 10)
+    assert feed.backend == "binance_fapi"
     assert "fapi down" in feed.last_error
 
 

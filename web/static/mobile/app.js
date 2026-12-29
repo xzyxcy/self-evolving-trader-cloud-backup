@@ -8,7 +8,7 @@
   const CYCLE_COLOR = { "极速上涨": "#34f5c8", "极速下跌": "#ff5c7a", "上涨通道": "#4ade80",
                         "下跌通道": "#f87171", "震荡区间": "#a78bfa" };
   const ACT = { hold: "不动", place_stop: "挂突破单", place_limit: "挂限价单", cancel: "撤单",
-                modify: "延伸止盈", close: "平仓", filled: "成交", tp1_partial: "TP1平半仓", auto_exit: "出场" };
+                modify: "延伸止盈", close: "平仓", filled: "成交", confirming: "已触价 · 待确认", unconfirmed: "已触价 · 未确认成交", tp1_partial: "TP1平半仓", auto_exit: "出场" };
   const EVT = { init_zone: "给出区间", rezone: "换区间", skip: "跳过" };
   const PHASE = {
     planning: ["◎", "开局判周期", "AI 正在结合主图和大周期，判断周期并给出支撑阻力"],
@@ -105,18 +105,36 @@
     $("gateUrl").value = localStorage.getItem(KEY_BASE) || "";
     presets();
   }
-  async function connect(urlRaw, save = true) {
+  let connecting = 0, reconnectTimer = 0;
+  async function connect(urlRaw, save = true, attempt = 0) {
+    const serial = ++connecting;
+    clearTimeout(reconnectTimer);
     let base;
     try { base = normalizeUrl(urlRaw); } catch (e) { $("gateMsg").textContent = e.message; return; }
     $("gateMsg").textContent = "正在连接 " + base + " …";
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    let retry = true;
     try {
-      const s = await fetch(base + "/api/state", { cache: "no-store" });
-      if (!s.ok) throw new Error("服务器返回 " + s.status);
-      await s.json();
+      const s = await fetch(base + "/api/state", { cache: "no-store", signal:ctrl.signal });
+      if (!s.ok) {
+        retry = s.status >= 500;
+        throw new Error("服务器返回 " + s.status);
+      }
+      const data = await s.json();
+      if (!data || !data.symbol || (!data.booting && !data.ai)) throw new Error("行情状态尚未就绪");
     } catch (e) {
-      $("gateMsg").textContent = "连接失败：" + e.message + "（请确认地址、端口及手机网络可达）";
+      if (serial !== connecting) return;
+      if (retry && attempt < 3) {
+        const delay = [2,4,8][attempt];
+        $("gateMsg").textContent = "看板连接暂时中断，" + delay + " 秒后重试";
+        reconnectTimer = setTimeout(() => connect(base, save, attempt+1), delay*1000);
+      } else {
+        $("gateMsg").textContent = "连接失败：" + (e.name === "AbortError" ? "请求超时" : e.message) + "，请重新连接";
+      }
       return;
-    }
+    } finally { clearTimeout(timer); }
+    if (serial !== connecting) return;
     BASE = base;
     if (save) localStorage.setItem(KEY_BASE, BASE);
     $("serverTag").textContent = BASE.replace(/^https?:\/\//, "");
@@ -271,7 +289,7 @@
 
   /* ---------------- 状态渲染 ---------------- */
   function renderTop(s) {
-    const sig = JSON.stringify([s.symbol, s.interval, s.source, s.price, s.countdown, s.ai, s.trading, s.feed_notice, s.stream_fallback]);
+    const sig = JSON.stringify([s.symbol, s.interval, s.source, s.price, s.countdown, s.ai, s.trading, s.feed_notice, s.stream_fallback, s.error, s.connectivity_failed]);
     if (sig === topSig) return;
     topSig = sig;
     $("symName").textContent = s.symbol || "—";
@@ -296,7 +314,9 @@
     pill.className = "trade-pill" + ((demo || live) && tr.enabled ? (live ? " live" : " demo") : "") + (tr.last_error ? " error" : "");
     pill.title = tr.last_error || s.feed_notice || tr.reason || "当前执行模式";
     const ap = $("aiPill");
-    if (a.error) setAi("AI 请求异常", a.retry_in ? `${a.retry_in}s 后重试` : "正在自动重试", "err");
+    if (s.error && /等待币安正式合约|尚未稳定/.test(s.error)) setAi("收盘复核中", "显示上次行情", "busy");
+    else if (s.connectivity_failed) setAi("行情重连中", "显示上次行情", "err");
+    else if (a.error) setAi("AI 请求异常", a.retry_in ? `${a.retry_in}s 后重试` : "正在自动重试", "err");
     else if (a.paused) setAi("AI 已暂停", "点击继续", "paused");
     else if (a.recovering) setAi("恢复模拟局", `剩 ${a.recovering} 根`, "busy");
     else if (a.busy) setAi("AI 思考中", a.task || "", "busy");
@@ -410,12 +430,12 @@
     } else if (o) {
       const dist = s.price != null ? (o.entry - s.price) : null;
       const accountLive = ["demo", "live"].includes(tr.mode) && tr.enabled;
-      h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · ${accountLive ? (tr.mode === "live" ? "实盘" : "Demo") + " 待触发" : "挂单中"}</span>
+      h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · ${accountLive ? (tr.mode === "live" ? "实盘" : "Demo") + (o.venue_state ? " "+esc(o.venue_state) : o.confirming ? " 待确认" : o.execution_note ? " 等待盘口" : " 待触发") : "挂单中"}</span>
         <span class="badge ${o.side === "buy" ? "b-buy" : "b-sell"}">${o.kind === "stop" ? "突破单" : "限价单"} · ${o.side === "buy" ? "多" : "空"}</span></div>
         <div class="kv"><div><span>挂单价</span><b class="c-entry">${fx(o.entry)}</b></div>
         <div><span>距现价</span><b>${dist == null ? "—" : (dist >= 0 ? "+" : "") + dist.toFixed(2)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(o.sl)}</b></div><div><span>TP1 / TP2</span><b class="c-tp small">${fx(o.tp1)} / ${fx(o.tp2)}</b></div></div>
-        <div class="set-hint">每根收盘 AI 可以撤单或改价。</div></div>`;
+        <div class="set-hint">${o.execution_note ? esc(o.execution_note) : "每根收盘 AI 可以撤单或改价。"}</div></div>`;
     } else h = `<div class="card"><div class="empty">空仓 · 没有挂单</div></div>`;
     $("posCards").innerHTML = h;
     const env = tr.mode === "live" ? "实盘" : tr.mode === "demo" ? "Demo" : "信号/纸面模式";
@@ -439,6 +459,7 @@
     } else {
       line = actBadge(st);
       if (st.action === "filled") line += ` @ ${fx(st.filled_at)}`;
+      else if (st.action === "confirming" || st.action === "unconfirmed") line += ' · 触发价 ' + fx(st.entry);
       else if (st.action === "tp1_partial") line += ` @ ${fx(st.exit)}${st.realized_R ? ` <b class="${st.realized_R<0?"c-sl":"c-tp"} small">${st.realized_R>0?"+":""}${Number(st.realized_R).toFixed(3)}R</b>` : ""}`;
       else if (st.action === "auto_exit") line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
       else if (st.reverse_exit && st.entry) line += `<span class="mono small">@ ${fx(st.entry)} · 仅平仓</span>`;
@@ -477,7 +498,8 @@
       const phase = m.error ? "行情异常" : m.booting ? "连接中" : m.paused ? "已暂停" : m.busy ? (m.task || "分析中") : PHASE_NAME[m.phase] || "等待中";
       const price = m.price == null ? "—" : Number(m.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8 });
       const posTxt = m.position ? "持仓" : m.pending ? "挂单" : "空仓";
-      const badge = m.trading?.last_error ? "交易异常" : m.ai_error ? "AI异常" : (m.error || phase);
+      const badge = m.trading?.last_error ? "交易异常" : m.ai_error ? "AI异常" :
+        /等待币安正式合约|尚未稳定/.test(m.error || "") ? "等收盘确认" : (m.error || phase);
       const b = document.createElement("button"); b.type = "button"; b.className = "watch-pick";
       b.innerHTML = `<span><b>${esc(m.symbol)}</b><em>${esc(m.interval)}</em></span>
         <span><strong>${esc(price)}</strong></span>
@@ -678,6 +700,7 @@
         <div class="set-row"><label>交易 API Key / Demo Key</label><button type="button" id="btnApi2" class="btn primary">配置</button></div>
         <div class="set-hint">Demo：${tc.demo?.configured ? "已配置 " + esc(tc.demo.key_mask) : "未配置"} · 实盘：${tc.live?.configured ? "已配置 " + esc(tc.live.key_mask) : "未配置"}。切换实盘需勾选风险确认，有持仓/待触发单时禁止切换。</div></div>
 
+      ${CFG.source === "binance" ? '<div class="card" id="feeSettings"></div>' : ""}
       <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span><span class="muted small">仅币安</span></div>
         <div class="set-row"><label>订单流 / 期权辅助</label>${switchHtml("setOF", !!CFG.orderflow, !isBin)}</div>
         <div class="set-hint">含持仓量、主动买卖比、多空比、期权墙/IV；现货模式仅作辅助参考。</div>
@@ -700,6 +723,17 @@
         <div class="set-row"><label for="setShadow">作者原版影子策略</label>${switchHtml("setShadow",CFG.author_shadow)}</div>
         <div class="set-hint">在 Demo 中独立调用当前模型，会消耗额外 Token。只模拟成交，结果显示在「决策」。中断超一根收盘线会分段统计。</div>
       </div>
+
+      ${BASE === location.origin ? `
+      <details class="card mobile-library" id="mobileLibrary">
+        <summary>CARDS · 经验卡库</summary>
+        <div role="status" id="mobileLibrarySummary">正在读取经验卡…</div>
+      </details>
+      <a class="entry-study" href="/static/entry/index.html?from=mobile">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18M7 15l4-5 4 3 6-8m-5 0h5v5"/></svg>
+        <span><strong>入场经验</strong><small>影子复盘 · 正在跟踪 · 入场经验卡</small></span>
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="m7 4 6 6-6 6"/></svg>
+      </a>` : ""}
 
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span><span class="muted small">${CFG.model?.is_custom ? "自定义" : "默认网关"}</span></div>
         <div class="set-row"><label for="setBase">API URL</label></div><input id="setBase" class="txt" value="${esc(CFG.model?.base || "")}" placeholder="https://.../v1">
@@ -730,7 +764,25 @@
         <div id="traceBody" class="trace-body">点「加载」查看</div></details>`;
     $("setSource").value = CFG.source; $("setTf").value = CFG.interval;
     $("setBase").value = CFG.model?.base || ""; $("setModel").value = CFG.model?.model || "";
+    const library = $("mobileLibrary");
+    if (library) library.ontoggle = async () => {
+      if (!library.open || library.dataset.loading) return;
+      const summary = $("mobileLibrarySummary");
+      library.dataset.loading = "1";
+      summary.textContent = "正在读取经验卡…";
+      try {
+        const data = await api("/api/experience-cards");
+        if (!summary.isConnected) return;
+        summary.innerHTML = `<table><thead><tr><th>市场周期</th><th>总数</th><th>正向</th><th>负向</th><th>其他</th></tr></thead>
+          <tbody>${data.cycles.map(row => `<tr><th>${esc(row.cycle)}</th><td>${esc(row.total)}</td><td>${esc(row.wins)}</td><td>${esc(row.losses)}</td><td>${esc(row.other)}</td></tr>`).join("")}</tbody></table>`;
+      } catch {
+        summary.textContent = "卡库暂时无法读取，收起后重新展开可重试。";
+      } finally {
+        delete library.dataset.loading;
+      }
+    };
     bindSettings();
+    if (CFG.source === "binance") window.FeeSettings?.mount($("feeSettings"), CFG.symbol, BASE, () => S);
   }
   function stepperRow(field, label, val, step, unit) {
     return `<div class="set-row"><label>${label}</label><div class="stepper">
@@ -861,7 +913,7 @@
     if (S.trading?.mode!=="demo") {node.hidden=true;return;}
     const x=await api("/api/strategy-comparison").catch(()=>null);
     if (!x || before!==activeId || (x.market_id && x.market_id!==activeId) || S?.symbol!==x.symbol || S?.interval!==x.interval) return;
-    window.renderComparison(node,x,esc,fx,mdhm);
+    window.renderComparison(node,x,esc,fx,mdhm,BASE);
   }
   async function loadAccountStops() {
     if (!S || mutating || document.hidden) return;
@@ -880,12 +932,16 @@
       }
     } catch {}
   }
+  let stateGeneration = null, stateFailures = 0;
   async function loadState() {
-    if (mutating || document.hidden || !BASE) return;
+    if (mutating || document.hidden || !BASE || stateGeneration === barGeneration) return;
+    const generation = stateGeneration = barGeneration;
     try {
-      const generation=barGeneration;
       const s = await api("/api/state", { timeout: 6000 });
       if (generation!==barGeneration) return;
+      if (!s || !s.symbol || (!s.booting && !s.ai)) throw new Error("行情状态响应不完整");
+      if (stateFailures) topSig = "";
+      stateFailures = 0;
       const first=!S;
       const id = s.multi_market ? s.market_id : null;
       const changed = id !== activeId || (S && [S.source, S.symbol, S.interval].join() !== [s.source, s.symbol, s.interval].join());
@@ -896,13 +952,20 @@
       else if(first) loadBars();
       $("marketStrip").hidden = !id;
       if (s.booting) {
-        $("price").textContent = "—"; setAi("初始化中", "正在连接行情…", "paused");
+        $("price").textContent = "—";
+        if (/等待币安正式合约|尚未稳定/.test(s.error || "")) setAi("收盘复核中", "等待正式合约数据", "busy");
+        else if (s.connectivity_failed) setAi("行情重连中", "自动重试", "err");
+        else setAi("初始化中", "正在连接行情…", "paused");
         return;
       }
       renderTop(s); renderDecision(s); renderPosition(s); renderTimeline(s);
       loadAccountStops();
-      if (s.error && !s.connectivity_failed) toast(s.error);
-    } catch (e) { if (streamErr > 2) setAi("连接异常", "正在重试", "err"); }
+      if (s.error && !s.connectivity_failed && !/等待币安正式合约|尚未稳定/.test(s.error)) toast(s.error);
+    } catch (e) {
+      if (generation === barGeneration && ++stateFailures >= 3) setAi("看板重连中", "数据暂未更新", "err");
+    } finally {
+      if (stateGeneration === generation) stateGeneration = null;
+    }
   }
   function resetView() {
     ++barGeneration; pendingBars=null;

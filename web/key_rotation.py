@@ -40,6 +40,11 @@ def verify(ex, adapter, runner):
     marker = next((s["extra"] for s in getattr(getattr(runner,"ep",None),"steps",[])
                    if (s.get("extra") or {}).get("venue_order_id")), None)
     cid = "set-open-" + tag
+    if marker and marker.get("venue_client_id"):
+        import re
+        require(ex.config.mode=="demo" and marker["venue_kind"]=="limit"
+                and re.fullmatch(cid+r"-[0-9a-f]{12}",marker["venue_client_id"]),bad)
+        cid=marker["venue_client_id"]
     if marker and marker["venue_kind"] == "stop":
         parent = ex._request("GET","/fapi/v1/algoOrder",{"clientAlgoId":cid},signed=True)
         require(parent.get("symbol")==ex.symbol and parent.get("clientAlgoId")==cid
@@ -212,7 +217,8 @@ def rotate(manager, engine, body, token=None, live_ack=False):
                 lock(e.lock)
             old = cfg.load()
             require(old.get(mode) != body[mode] or old["mode"] != mode, "与当前密钥相同，未执行平仓或变更")
-            from . import demo_reverse
+            from . import demo_reverse, demo_resting
+            require(not any(demo_resting.busy(e) for e in engines.values()), "请先暂停并确认预挂单已撤销或成交")
             require(not any(demo_reverse.busy(e) for e in engines.values()), "反向委托正在处理中，请稍后更换密钥")
             items = plan(engines,old,target,mode)
             preview = challenge(body,old,items,token,live_ack)

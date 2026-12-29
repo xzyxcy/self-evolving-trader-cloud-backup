@@ -14,6 +14,7 @@ import queue
 import sqlite3
 import threading
 import time
+from . import shadow_history as history
 from .live_checkpoint import write, FIELDS, _AI_MEMORY_FIELDS
 
 ROOT=Path(__file__).resolve().parents[1]/"data"/"shadow1225"
@@ -122,6 +123,7 @@ def process(job):
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
     stamp=int(frame.time.iloc[-1])
     z=json.loads(gzip.decompress(path.read_bytes())) if path.exists() else None
+    z=history.prepare(ROOT,key,z,path,write)
     if z and stamp<=z["cursor"]:
         return z["public"]
     # No backdated AI calls after outages. Keep the old series archived and mark the gap.
@@ -140,10 +142,15 @@ def process(job):
     if z["runner"]:
         restore(r,z["runner"])
     before=r.decider.usage.get("calls",0)
-    if z["runner"]:
-        r.feed(frame,len(frame)-1)
-    else:
-        r.begin(frame,len(frame)-1)
+    records=[]
+    def advance(runner, bars, begin, interrupted=False):
+        try:
+            history.record(runner,bars,higher,symbol,interval,C.BASE_TF_SEC,C.HIGH_TF_SEC,
+                           begin=begin,gap=interrupted,records=records)
+        except Exception:
+            history.commit(ROOT,key,[e for e in records if e["kind"]=="error"],None)
+            raise
+    advance(r,frame,not z["runner"],gap)
     view["calls"]+=r.decider.usage.get("calls",0)-before
     view["bars"]+=1
     pos=r.state.position
@@ -163,12 +170,15 @@ def process(job):
         net=_add(view["stats"],pos.entry,price,pos.side)
         view["recent"]=(view["recent"]+[dict(t=view["close"],side=pos.side,entry=pos.entry,
                           exit=price,outcome=r.ep.outcome,net=net)])[-20:]
+        records[-1]["trade"]=dict(view["recent"][-1])
+        records[-1]["trade"]["fee_per_side"]=RATE
     if r.done:
         count=C.WARMUP_BARS
         r=_make(symbol,interval,stamp,context,flow,"shadow_"+str(stamp))
-        r.begin(frame.tail(count).reset_index(drop=True),count-1)
+        advance(r,frame.tail(count).reset_index(drop=True),True)
         view["calls"]+=r.decider.usage.get("calls",0)
     z.update(runner=snapshot(r),cursor=stamp,length=count)
+    history.commit(ROOT,key,records,z)
     write(path,z)
     return view
 

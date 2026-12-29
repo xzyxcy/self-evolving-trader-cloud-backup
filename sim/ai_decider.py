@@ -338,7 +338,12 @@ class AIDecider:
         anchor_sig = (C.BASE_TF_LABEL, C.HIGH_TF_LABEL, inc_flow)
         ltf_reset = use_anchored and self._ltf_needs_reset(ctx, anchor_sig)
         # 经验卡与追加式 K 线窗口同步刷新：任一触发重置时一并刷新，杜绝错峰两次缓存失效。
-        cards_text, cards_refreshed = self._fetch_cards(cycle, mode, facts, force_refresh=ltf_reset)
+        pairing = getattr(self, "_pairing", None)
+        if pairing is None:
+            cards_text, cards_refreshed = self._fetch_cards(cycle, mode, facts, force_refresh=ltf_reset)
+        else:
+            cards_text, cards_refreshed = pairing.prepare(
+                self, ctx, state, cycle, mode, facts, ltf_reset)
         h1_for_prompt, ltf_for_prompt = (
             self._update_prompt_anchors(ctx, h1_latest, anchor_sig, force_reset=(ltf_reset or cards_refreshed))
             if use_anchored else (h1_latest, None)
@@ -523,7 +528,12 @@ class AIDecider:
             diag = {"attempt": len(attempts) + 1, "finish_reason": None, "reasoning_chars": 0,
                     "content_chars": 0, "termination": "error", "json_parsed": False}
             try:
-                txt, usage = self._chat(system, user, max_tokens, phase, diagnostics=diag)
+                pairing = getattr(self, "_pairing", None) if phase != "plan" else None
+                if pairing is None:
+                    txt, usage = self._chat(system, user, max_tokens, phase, diagnostics=diag)
+                else:
+                    with pairing.request(system, user):
+                        txt, usage = self._chat(system, user, max_tokens, phase, diagnostics=diag)
                 self._acc(usage)
                 m_used = diag.get("model") or llm._model()
                 if isinstance(m_used, str) and m_used.strip():

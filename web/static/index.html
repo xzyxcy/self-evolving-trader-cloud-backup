@@ -11,8 +11,21 @@
   <link rel="stylesheet" href="/static/style.css?v=27" />
   <script src="/static/vendor/lightweight-charts.js"></script>
   <link rel="stylesheet" href="/static/mobile.css?v=2" />
-  <link rel="stylesheet" href="/static/assets.css?v=equity1">
   <link rel="stylesheet" href="/static/chart-panes.css?v=panes1226a">
+  <link rel="stylesheet" href="/static/fee-settings.css?v=fees1227a">
+  <link rel="stylesheet" href="/static/shadow-history.css?v=archive1227a">
+  <style>
+    .profit-link{display:inline-flex;gap:7px;align-items:center;flex:none;text-decoration:none;color:#69f2d9;border:1px solid #29605e;background:#10302f;padding:9px 12px;font-size:14px;font-weight:600;white-space:nowrap;border-radius:9px}
+    .profit-link:hover,.profit-link:focus-visible{color:#dffff9;background:#164944;outline:1px solid #62e1cc}
+    .topbar .brand-text{min-width:0}
+    .topbar .brand-text h1{overflow:hidden;text-overflow:ellipsis}
+    .topbar .brand-text p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    @media(min-width:901px) and (max-width:1300px){.topbar .brand-text{display:none}.topbar .brand{flex:none}}
+    @media(min-width:901px) and (max-width:1030px){.topbar .brand-mark{display:none}.topbar,.topbar .top-right{gap:8px}.topbar .profit-link{padding:10px 8px}}
+    @media(max-width:900px){.topbar .profit-link{margin-left:auto;padding:10px 9px;min-height:42px}}
+    @media(max-width:379px),(min-width:601px) and (max-width:749px){.topbar .brand-text{display:none}.topbar .profit-link{margin-left:0}}
+  </style>
+  <link rel="stylesheet" href="/static/entry/settings.css?v=entryNav1229a">
 </head>
 <body>
   <div class="bg-layers" aria-hidden="true">
@@ -61,6 +74,7 @@
           <h1>SELF-EVOLVING&nbsp;TRADER</h1>
           <p>价格行为 · 经验进化 · 实时推演</p>
         </div>
+        <a class="profit-link" href="/static/profit.html"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" aria-hidden="true"><path d="M2 3v14h16M5 12l4-4 3 3 6-7m-5 0h5v5"/></svg>累计盈利</a>
       </div>
 
       <div class="ticker">
@@ -97,12 +111,6 @@
       </div>
     </header>
 
-    <section class="asset-strip" id="assetSummary" aria-label="账户资产汇总">
-      <div><b>账户资产</b><span class="asset-mode"></span></div>
-      <div class="asset-overview">正在读取账户汇总…</div>
-      <button type="button" class="icon-btn" aria-haspopup="dialog" aria-controls="assetDialog">资产分析</button>
-      <span class="asset-status"></span>
-    </section>
     <section class="watch-strip" id="marketStrip" aria-label="同时监控" hidden>
       <div class="watch-label">同时监控<span id="marketCount" class="mono">—</span></div>
       <button class="icon-btn" type="button" id="watchPrev" aria-label="向左查看监控" hidden>‹</button>
@@ -312,15 +320,10 @@
   <div class="toast" id="toast"></div>
 
   <script src="/static/chart-panes.js?v=panes1226a"></script>
-  <script src="/static/comparison.js?v=stability1226a"></script>
-<script src="/static/app.js?v=stability1226a"></script>
+  <script src="/static/shadow-history.js?v=archive1227a"></script>
+<script src="/static/comparison.js?v=archive1227a"></script>
+<script src="/static/fee-settings.js?v=fees1227a"></script>
+<script src="/static/app.js?v=entryNav1229a"></script>
   <script src="/static/mobile-ui.js?v=1"></script>
-  <dialog class="assist-dialog asset-detail" id="assetDialog" aria-labelledby="assetTitle">
-    <div class="asset-head"><h2 id="assetTitle">账户与品种分析</h2><button type="button" class="icon-btn asset-close">关闭</button></div>
-    <div class="asset-selectors"><select class="sel" aria-label="汇总品种"><option value="">全账户</option></select>
-      <select class="sel" name="period" aria-label="收益时段"><option value="month">本月</option><option value="year">本年</option></select></div>
-    <div class="asset-body"></div>
-  </dialog>
-  <script src="/static/assets.js?v=stability1226a"></script>
 </body>
 </html>

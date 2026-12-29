@@ -212,7 +212,11 @@ def submit(e,j,a,ex):
             raise RiskBlocked(reason)
         j['fee_bps']=e._entry_cost["taker"]
         qty=ex.quantity_for_risk(entry,float(stop),equity,atr=j["atr"])
+        gate={"reverse_stop":entry if j["kind"]=="stop" else None}
+        checked=a.check_entry_gap(j["side"],j["atr"],**gate)
         ex.set_leverage()
+        if isinstance(checked,(int,float)) and not 0<=time.time()-checked<=1:
+            a.check_entry_gap(j["side"],j["atr"],**gate)
     except RiskBlocked as exc:
         finish_pending(e,j,"原仓已平，新仓风控拦截："+str(exc))
         return

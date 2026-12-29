@@ -294,6 +294,9 @@ class MarketManager:
             if mid not in self.engines or len(self.engines) == 1:
                 return self.list_markets(ok=False, error='市场不存在或只剩最后一个市场')
             target = self.engines[mid]
+            if live.demo_resting.busy(target) or (live.demo_resting.manages(target,
+                    getattr(getattr(getattr(target,"runner",None),"state",None),"pending",None))):
+                return self.list_markets(ok=False,error="请先暂停并等待 Demo 委托对账完成")
             if live.demo_reverse.busy(target):
                 return self.list_markets(ok=False,error="当前有反向委托正在处理")
             state = target.state()
@@ -321,6 +324,8 @@ class MarketManager:
                 if body.get('mode') == 'live' and body.get('confirm_live') is not True:
                     raise ValueError('切换实盘需要明确确认风险')
                 for engine in self.engines.values():
+                    if live.demo_resting.busy(engine):
+                        raise ValueError("请先暂停并等待 Demo 预挂单对账完成")
                     if live.demo_reverse.busy(engine):
                         raise ValueError("当前有反向委托正在处理")
                     state = engine.state()

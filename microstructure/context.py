@@ -4,11 +4,11 @@ from __future__ import annotations
 from . import replay
 
 
-def at_close(source, symbol, interval, cutoff_ms, period_s, *, flow=True, heat=True):
+def at_close(source, symbol, interval, cutoff_ms, period_s, *, flow=True, heat=True, required_origin=None):
     if not (flow or heat):
         return {}
     snap = replay.lookup(source, symbol, interval, cutoff_ms)
-    if not snap:
+    if not snap or (required_origin and snap.get("analysis_source")!=required_origin):
         return {}
     age = cutoff_ms - snap['available_ms']
     if not 0 <= age <= period_s * 1000:

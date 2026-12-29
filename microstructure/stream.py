@@ -109,14 +109,9 @@ class MarketStream:
         return OrderBook(response.json(), self.spot)
 
     def _rest_url(self, kind):
-        # Keep public fallback data in the same environment as private trading.
-        if self.spot:
-            base = 'https://api.binance.com/api/v3'
-        else:
-            from web.trading_config import load
-            host = 'fapi.binance.com' if load()['mode'] == 'live' else 'demo-fapi.binance.com'
-            base = f'https://{host}/fapi/v1'
-        return base + ('/depth' if kind == 'depth' else ('/trades' if not self.spot else '/trades'))
+        # The REST book and trades must match the public websocket.
+        base = 'https://api.binance.com/api/v3' if self.spot else 'https://fapi.binance.com/fapi/v1'
+        return base + ('/depth' if kind == 'depth' else '/trades')
 
     def _rest_get(self, kind, params):
         response = httpx.get(self._rest_url(kind), params=params, timeout=6)

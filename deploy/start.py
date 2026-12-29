@@ -20,4 +20,8 @@ settings = root / "web/.multi_settings.json"
 if not settings.exists() and not (root/"web/.live_settings.json").exists():
     settings.write_text(json.dumps(dict(active="m1", next_id=2, markets=[
         dict(id="m1", symbol="BTCUSDT", source="binance", interval="15m", paused=True)])))
+if os.environ.get("SET_PAIRED_CARDS") == "1":
+    marker = root / "data/paired_audit/ENABLED"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch(exist_ok=True)
 os.execv(sys.executable, [sys.executable, "-m", "web.server"])

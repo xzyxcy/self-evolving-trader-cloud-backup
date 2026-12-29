@@ -14,7 +14,7 @@
   const CYCLE_COLOR = { "极速上涨": "#34f5c8", "极速下跌": "#ff5c7a", "上涨通道": "#4ade80",
                         "下跌通道": "#f87171", "震荡区间": "#a78bfa" };
   const ACT = { hold: "不动", place_stop: "挂突破单", place_limit: "挂限价单", cancel: "撤单",
-                modify: "延伸止盈", close: "平仓", filled: "成交", tp1_partial: "TP1平半仓", auto_exit: "出场" };
+                modify: "延伸止盈", close: "平仓", filled: "成交", confirming: "已触价 · 待确认", unconfirmed: "已触价 · 未确认成交", tp1_partial: "TP1平半仓", auto_exit: "出场" };
   const EVT = { init_zone: "给出区间", rezone: "换区间", skip: "跳过", skip_breakout: "突破 · 提前重判" };
 
   const pad = n => String(n).padStart(2, "0");
@@ -96,8 +96,12 @@
     const key = path.split('?')[0];
     if (pendingReads.get(key) === signal) return;
     pendingReads.set(key, signal);
+    const request = new AbortController();
+    const abort = () => request.abort();
+    const timer = setTimeout(abort, key === '/api/state' ? 6500 : 12000);
+    signal.addEventListener("abort", abort, { once: true });
     try {
-      const res = await fetch(path, { cache: 'no-store', signal });
+      const res = await fetch(path, { cache: 'no-store', signal: request.signal });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '服务未连接');
       if (!signal.aborted && (key === '/api/state' || matchesView(data))) {
@@ -110,6 +114,8 @@
         if (stateReadFailures >= 3) setAi({ err: '服务未连接' });
       }
     } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
       if (pendingReads.get(key) === signal) pendingReads.delete(key);
     }
   }
@@ -499,7 +505,7 @@
       const reveal = selected && !card.classList.contains('active');
       card.classList.toggle('active', selected);
       pick.setAttribute('aria-pressed', String(selected));
-      const phase = m.error ? '行情异常' : m.booting ? '连接中' : m.paused ? '已暂停' : m.busy ? (m.task || '分析中') : PHASE_NAME[m.phase] || '等待中';
+      const phase = m.error ? (/等待币安正式合约|尚未稳定/.test(m.error) ? '等收盘确认' : '行情异常') : m.booting ? '连接中' : m.paused ? '已暂停' : m.busy ? (m.task || '分析中') : PHASE_NAME[m.phase] || '等待中';
       const price = m.price == null ? '—' : Number(m.price).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 8 });
       const sourceLabel = sourceNames[m.source] || m.source;
       const name = `${sourceLabel} · ${m.symbol} · ${m.interval}`;
@@ -706,7 +712,8 @@
       const cdBox = $("cdNum").closest(".countdown");
       if (cdBox) cdBox.title = s.interval ? `距本根 ${s.interval} 收盘` : "距本根收盘";
       $("aiPill").title = s.error || "正在连接行情…";
-      if (s.error) setAi({ err: s.error });
+      if (s.error && /等待币安正式合约|尚未稳定/.test(s.error)) setAi({ main: "收盘复核中", sub: "等待正式合约数据", cls: "busy" });
+      else if (s.error) setAi({ err: s.error });
       else setAi({ main: "初始化中", sub: "正在连接行情…", cls: "paused" });
       return;
     }
@@ -718,7 +725,7 @@
     setEvents(s);
     if (!["demo","live"].includes(s.trading?.mode)) { $("demoFills").hidden = true; fillSig = ""; }
     renderDecision(s); renderPosition(s); renderTimeline(s); renderSummary(s);
-    if (s.error && !s.connectivity_failed) toast(s.error);
+    if (s.error && !s.connectivity_failed && !/等待币安正式合约|尚未稳定/.test(s.error)) toast(s.error);
   }
 
   function setAi({ main, sub, cls = "", err }) {
@@ -770,7 +777,9 @@
     if (s.feed_backend === "binance_spot_proxy") {
       $("marketSource").textContent = "BINANCE · PERP / 现货信号";
     }
-    if (a.error) setAi({ main: "AI 请求异常", sub: a.retry_in ? `${a.retry_in} 秒后自动重试` : "正在自动重试", cls: "err" });
+    if (s.error && /等待币安正式合约|尚未稳定/.test(s.error)) setAi({ main: "收盘复核中", sub: "保留上次行情 · 自动重试", cls: "busy" });
+    else if (s.connectivity_failed) setAi({ main: "行情重连中", sub: "当前显示上次行情", cls: "err" });
+    else if (a.error) setAi({ main: "AI 请求异常", sub: a.retry_in ? `${a.retry_in} 秒后自动重试` : "正在自动重试", cls: "err" });
     else if (a.paused) setAi({ main: "AI 已暂停", sub: "点击继续", cls: "paused" });
     else if (a.recovering) setAi({ main: "恢复模拟局", sub: `剩 ${a.recovering} 根 · 只执行原订单`, cls: "busy" });
     else if (a.busy) setAi({ main: "AI 思考中", sub: a.task, cls: "busy" });
@@ -1127,13 +1136,13 @@
       const dist = s.price != null ? (o.entry - s.price) : null;
       const accountLive = s.trading && ["demo", "live"].includes(s.trading.mode) && s.trading.enabled;
       const envName = s.trading?.mode === "live" ? "实盘" : "Demo";
-      h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · ${accountLive ? envName + " 待触发" : "挂单中"}</span>
+      h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · ${accountLive ? envName + (o.venue_state ? " "+esc(o.venue_state) : o.confirming ? " 待确认" : o.execution_note ? " 等待盘口" : " 待触发") : "挂单中"}</span>
         <span class="badge ${o.side === "buy" ? "b-buy" : "b-sell"}">${o.kind === "stop" ? "突破单" : "限价单"} · ${o.side === "buy" ? "多" : "空"}</span></div>
         <div class="kv"><div><span>挂单价</span><b class="c-entry">${fx(o.entry)}</b></div>
         <div><span>距现价</span><b>${dist == null ? "—" : (dist >= 0 ? "+" : "") + dist.toFixed(2)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(o.sl)}</b></div>
         <div><span>TP1 / TP2</span><b class="c-tp small">${fx(o.tp1)} / ${fx(o.tp2)}</b></div></div>
-        <div class="muted small">每根收盘 AI 可以撤单或改价。</div></div>`;
+        <div class="muted small">${o.execution_note ? esc(o.execution_note) : "每根收盘 AI 可以撤单或改价。"}</div></div>`;
     } else {
       h = `<div class="card"><div class="empty">空仓 · 没有挂单</div></div>`;
     }
@@ -1150,6 +1159,7 @@
     } else {
       line = actBadge(st);
       if (st.action === "filled") line += `@ ${fx(st.filled_at)}`;
+      else if (st.action === "confirming" || st.action === "unconfirmed") line += ' · 触发价 ' + fx(st.entry);
       else if (st.action === "tp1_partial") line += `@ ${fx(st.exit)}${st.realized_R ? ` <span class="mono small ${st.realized_R<0?"c-sl":"c-tp"}">${st.realized_R>0?"+":""}${Number(st.realized_R).toFixed(3)}R</span>` : ""}`;
       else if (st.action === "auto_exit") line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
       else if (st.reverse_exit && st.entry) line += `<span class="mono small">@ ${fx(st.entry)} · 仅平仓</span>`;
@@ -1385,6 +1395,7 @@
         <div class="set-hint">模拟盘：${tc.demo.configured ? '已配置 ' + esc(tc.demo.key_mask) : '未配置'} · 实盘：${tc.live.configured ? '已配置 ' + esc(tc.live.key_mask) : '未配置'}。两套 Key 独立保存；切换实盘需明确确认，账户有持仓或待触发策略单时禁止切换。</div>
       </div>
 
+      ${isFutures ? '<div class="card" id="feeSettings"></div>' : ""}
       <div class="card" id="strategySwitches"><div class="card-h"><span class="card-t">策略控制</span>
         <span class="muted small">全部监控品种 · 自动保存</span></div>
         <div class="set-row"><label for="setReverse">反向平仓 · 仅 Demo</label>${assistSwitch("setReverse","反向平仓",CFG.reverse_close,true)}</div>
@@ -1433,6 +1444,12 @@
         <div id="cardsSummary" class="cards-summary" role="status">正在读取经验卡…</div>
         <button type="button" class="support-btn" id="supportAuthor">支持作者 · 获取完整经验库</button>
       </div>
+
+      <a class="entry-study" href="/static/entry/index.html">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18M7 15l4-5 4 3 6-8m-5 0h5v5"/></svg>
+        <span><strong>入场经验</strong><small>影子复盘 · 正在跟踪 · 入场经验卡</small></span>
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="m7 4 6 6-6 6"/></svg>
+      </a>
 
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
         <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
@@ -1601,6 +1618,7 @@
       showVP = $("setVP").checked; localStorage.setItem(displayKey("showVP"), showVP ? "1" : "0"); applyHeatToggle();
     };
     $("openTradingConfig").onclick = openTradingConfigDialog;
+    if (isFutures) window.FeeSettings?.mount($("feeSettings"), CFG.symbol, "", () => S);
     $("openTokenGuide").onclick = () => $("tokenGuideDialog").showModal();
     $("testModel").onclick = async () => {
       const msg = $("modelMsg"), btn = $("testModel");

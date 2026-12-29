@@ -4,22 +4,18 @@
 正在走的那根单独返回，只给页面画图用。
 """
 from __future__ import annotations
-import os
+from . import primary_quotes
 import threading
 import time
 import httpx
 import pandas as pd
 from sim import data as D
 
-# 私有交易端点与公共行情端点保持一致；显式环境变量仅用于网络诊断覆盖。
-BASE = os.environ.get("BINANCE_PUBLIC_BASE_URL", "").rstrip("/")
-
-
+# Public analysis never receives credentials and is independent of the execution venue.
 def public_base() -> str:
-    if BASE:
-        return BASE
-    from .trading_config import load
-    return "https://fapi.binance.com" if load()["mode"] == "live" else "https://demo-fapi.binance.com"
+    return primary_quotes.PUBLIC
+
+
 _TF_SEC = {"15m": 900, "1h": 3600}
 
 
@@ -31,7 +27,11 @@ class FeedUnavailable(FeedError):
     """连接失败、地区限制或上游服务不可用。"""
 
 
-_client = httpx.Client(timeout=15)
+class FeedVerification(FeedUnavailable):
+    """HTTP succeeded, but no usable confirmed close is available yet."""
+
+
+_client = httpx.Client(timeout=httpx.Timeout(6.0, connect=4.0))
 _symbol_lock = threading.Lock()
 _symbol_cache = (0.0, frozenset())
 
@@ -83,9 +83,18 @@ def _get(path: str, params: dict):
 def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict | None]:
     """返回 (已收盘K线DataFrame, 正在走的那根dict或None)。
     time=开盘UTC秒；保留基础资产成交量、成交额、笔数及主动买入字段。"""
-    raw = _get("/fapi/v1/klines", {"symbol": symbol, "interval": interval,
-                                   "limit": min(limit + 1, 1500)})
-    return decode_klines(raw, limit)
+    try:
+        return primary_quotes.candles(_get, decode_klines, symbol, interval, limit)
+    except primary_quotes.ClosePending as exc:
+        raise FeedVerification(str(exc)) from exc
+    except (KeyError,IndexError,ValueError,TypeError,OverflowError) as exc:
+        raise FeedVerification(f"正式合约收盘复核失败：{exc}") from exc
+
+
+def before(symbol,interval,end,limit):
+    raw = _get("/fapi/v1/klines", {"symbol":symbol,"interval":interval,
+                                   "limit":limit,"endTime":int(end)*1000-1})
+    return decode_klines(raw,limit)[0]
 
 
 def decode_klines(raw: list, limit: int) -> tuple[pd.DataFrame, dict | None]:

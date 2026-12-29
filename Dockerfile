@@ -1,6 +1,6 @@
 FROM python:3.13-slim
 
-# 国内网络默认走清华源；如需官方源：docker compose build --build-arg PIP_INDEX_URL=https://pypi.org/simple
+# 默认使用 PyPI，可通过构建参数更改软件源：docker compose build --build-arg PIP_INDEX_URL=https://pypi.org/simple
 ARG PIP_INDEX_URL=https://pypi.org/simple
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

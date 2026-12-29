@@ -144,7 +144,7 @@ class MarketStreamTests(unittest.TestCase):
                 patch.object(s._stop, 'wait', side_effect=lambda _: s._stop.set()):
             s._rest_worker('depth')
         get.assert_called_once_with('depth', {'symbol': 'BTCUSDT', 'limit': 1000})
-        self.assertIn('/fapi/v1/depth', s._rest_url('depth'))
+        self.assertEqual('https://fapi.binance.com/fapi/v1/depth', s._rest_url('depth'))
         self.assertEqual(s.fallback_streams(), ['depth'])
         self.assertEqual(s.timed_out_streams(), [])
         self.assertIsNone(s._book.features(100)['ofi_1m'])
@@ -163,7 +163,7 @@ class MarketStreamTests(unittest.TestCase):
                 patch.object(s._stop, 'wait', side_effect=lambda _: None):
             s._rest_worker('trade')
         self.assertEqual(calls[1][1]['fromId'], 13)
-        self.assertIn('demo-fapi.binance.com/fapi/v1/trades', s._rest_url('trade'))
+        self.assertEqual('https://fapi.binance.com/fapi/v1/trades', s._rest_url('trade'))
         self.assertEqual(s._trade_id, 12)
         self.assertEqual(s.fallback_streams(), ['trade'])
 

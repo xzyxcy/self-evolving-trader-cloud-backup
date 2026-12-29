@@ -1,5 +1,5 @@
 "use strict";
-window.renderComparison = function(node,x,esc,fx,mdhm){
+window.renderComparison = function(node,x,esc,fx,mdhm,base=""){
     node.hidden=!x.eligible;
     if (node.hidden) return;
     const line=(name,q)=>{
@@ -29,8 +29,10 @@ window.renderComparison = function(node,x,esc,fx,mdhm){
         ${(x.recent||[]).slice(-5).reverse().map(t=>`<div>${mdhm(t.t)} · ${t.side==="buy"?"多":"空"} · ${esc(t.outcome)} · ${t.net.toFixed(2)} USDT</div>`).join("")}
         </details>`;
     } else if (!x.error) html+='<div class="muted small">'+(!x.enabled?'可在设置中开启':x.paused?'等待恢复监控':'正在等待独立模拟结果，影子策略不提交订单。')+'</div>';
+    html+='<button class="sh-open" type="button">查看影子决策存档</button>';
     if(node.dataset.rendered!==html){
       node.innerHTML=html;node.dataset.rendered=html;
+      node.querySelector(".sh-open").onclick=()=>window.openShadowHistory(x.symbol,x.interval,base);
       if(open && node.querySelector("details"))node.querySelector("details").open=true;
     }
   };

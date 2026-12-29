@@ -89,7 +89,7 @@ def screen(e,side,kind,entry,stop,tp1,tp2,cycle,atr,*,sending=False,stamp=None):
     if not a.enabled or a.config.mode not in ('demo','live'):
         return ""
     try:
-        if (e.source!='binance' or e._feed.backend!='binance_fapi'
+        if (getattr(e,"error","") or e.source!='binance' or e._feed.backend!='binance_fapi'
                 or a.executor.symbol!=e.symbol or cycle not in C.CYCLES):
             return "合约行情或决策周期不可用"
         now=time.time()
@@ -154,6 +154,8 @@ def settled_cost(e,r):
         cfg=a.config
         owner=demo_fills.owner_for(cfg.mode,cfg.api_key)
         tag='set-open-'+a._tag(r.episode_id)
+        tag=next((s['extra']['venue_client_id'] for s in r.ep.steps
+                  if (s.get('extra') or {}).get('venue_client_id','').startswith(tag+'-')),tag)
         with closing(sqlite3.connect(demo_fills.DB.as_uri()+'?mode=ro',uri=True,timeout=.25)) as db:
             rows=db.execute("""SELECT ts,kind,side,qty,price,pnl,fee,asset FROM fills
                 WHERE owner=? AND symbol=? AND ts>=(SELECT min(f.ts) FROM fills f JOIN jobs j

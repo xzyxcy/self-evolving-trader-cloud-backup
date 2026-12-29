@@ -47,7 +47,7 @@ def snapshot(engine):
         if hasattr(engine.ai, k):
             ai_data[k] = getattr(engine.ai, k)
     ep_data = asdict(r.ep) if r.ep else None
-    return dict(version=1, market=[engine.source, engine.symbol, engine.interval],
+    return dict(version=1, analysis_source="fapi.binance.com" if engine.source=="binance" else engine.source, market=[engine.source, engine.symbol, engine.interval],
                 frame=frame.to_dict('list'), cursor=int(frame.time.iloc[-1]),
                 order_window=engine._order_window,
                 intrabar_fill=getattr(engine, '_intrabar_fill', None),
@@ -98,7 +98,7 @@ def recover_pending(r, frame, cursor, interval):
         extra={"auto_expire":True,"applied":True,"restored":True,"expired_order":asdict(o)}))
 
 
-def restore(engine, path, fresh):
+def restore(engine, path, fresh, *, official=False, forming=None):
     with gzip.open(path, 'rt', encoding='utf-8') as f:
         data = json.load(f)
     if data['version'] != 1 or data['market'] != [engine.source, engine.symbol, engine.interval]:
@@ -115,11 +115,24 @@ def restore(engine, path, fresh):
         raise ValueError('模拟局存档校验失败')
     if not fresh.time.is_monotonic_increasing or not fresh.time.is_unique:
         raise ValueError('行情时间重复或乱序')
+    if official:
+        from . import primary_quotes, binance_feed
+        new_frame = primary_quotes.rebase(old,fresh,engine.interval,
+            lambda end,n:binance_feed.before(engine.symbol,engine.interval,end,n))
+        fresh = binance_feed.add_indicators(new_frame,engine.interval)
+        old = fresh.iloc[:len(old)].copy()
     newer = fresh[fresh.time > cursor]
     # While Binance owns a submitted reversal, recover it by its client ID
     # before replaying any bars. A long outage can exceed the feed lookback.
-    from . import demo_reverse
+    from . import demo_reverse, demo_resting
     venue_recovery = False
+    if demo_resting.busy(engine):
+        journal=json.loads(demo_resting.path(engine).read_bytes())
+        if (journal["symbol"]!=engine.symbol or journal["interval"]!=engine.interval
+                or journal["ep"]!=episode_id or int(fresh.time.iloc[-1])<cursor
+                or demo_reverse.busy(engine)):
+            raise ValueError("预挂单与原策略局不匹配，保留订单记录")
+        venue_recovery=True
     if demo_reverse.busy(engine):
         journal = json.loads(demo_reverse.path(engine).read_text())
         venue_recovery = (journal["symbol"] == engine.symbol and
@@ -162,6 +175,15 @@ def restore(engine, path, fresh):
                                      if (s.get('extra') or {}).get('trace')), None)
     engine._order_window, engine._last_action_time = data['order_window'], data['last_action']
     engine._intrabar_fill = data.get('intrabar_fill')
+    if official and data.get("analysis_source")!="fapi.binance.com":
+        # Keep a local intent's original expiry. Never import pre-cutover
+        # highs/lows from the new venue as post-order touches.
+        if r.state.pending and not r.state.position and not venue_recovery:
+            if not forming or len(newer):
+                raise ValueError("待触发单需使用同一收盘游标切换行情")
+            engine._order_window=dict(time=forming["time"],baseline=dict(forming),bar=None)
+        if not r.state.position:
+            engine._intrabar_fill=None
     engine.queue.clear()
     engine.queue.extend(range(len(old), len(merged)))
     engine._offline_end = len(merged) - 1

@@ -1,9 +1,9 @@
 /* Service Worker：仅缓存应用外壳，交易 API 始终走网络 */
-const CACHE = "set-mobile-stability1226a";
+const CACHE = "set-mobile-entry1229a";
 const SHELL = [
-  "./", "./index.html", "./style.css?v=4", "./app.js?v=stability1226a",
-  "/static/chart-panes.js?v=panes1226a", "/static/chart-panes.css?v=panes1226a",
-  "/static/comparison.js?v=stability1226a",
+  "./", "./index.html", "./style.css?v=4", "./app.js?v=entryNav1229a",
+  "/static/entry/settings.css?v=entryNav1229a", "/static/chart-panes.js?v=panes1226a", "/static/chart-panes.css?v=panes1226a",
+  "/static/comparison.js?v=archive1227a",
   "./manifest.webmanifest", "./icon-192.png", "./icon-512.png",
   "../static/vendor/lightweight-charts.js"
 ];
@@ -15,8 +15,12 @@ self.addEventListener("activate", e => {
 });
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.pathname.includes("/api/")) return;
-  if (url.origin !== self.location.origin) return;
+  if (e.request.method !== "GET" || url.origin !== self.location.origin) return;
+  // Both /api/assets and /static/api/profit.json must bypass the shell and HTTP caches.
+  if (url.pathname.includes("/api/")) {
+    e.respondWith(fetch(e.request, { cache: "no-store" }));
+    return;
+  }
   e.respondWith(
     fetch(e.request).then(res => {
       if (res && res.ok) {

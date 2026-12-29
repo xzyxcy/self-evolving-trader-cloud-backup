@@ -22,7 +22,7 @@ from sim import config as C
 from sim.config import CYCLES
 from web.card_browser import browse_cards
 from web.live import LiveEngine, saved_market
-from web import trading_config, demo_fills
+from web import trading_config, demo_fills, fee_scenarios
 
 STATIC = Path(__file__).resolve().parent / "static"
 MOBILE = STATIC / "mobile"
@@ -116,6 +116,63 @@ def _stop_asset_sync():
     app.state.asset_stop.set()
 
 
+@app.on_event("startup")
+def retire_profit_snapshot():
+    # Older processes publish this one temporary, login-protected response.
+    folder=STATIC / "api"
+    try:
+        if folder.is_dir() and not folder.is_symlink() and (folder/".profit-bridge").is_file():
+            (folder/".profit-bridge").unlink(missing_ok=True)
+            (folder/"profit.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+@app.on_event("startup")
+def start_realtime_display():
+    from web import realtime
+    folder=STATIC/"api"
+    if folder.is_dir() and not folder.is_symlink() and (folder/".pulse-bridge").is_file():
+        try:
+            (folder/".pulse-bridge").unlink(missing_ok=True)
+            for name in ("pulse.json","profit.json"):
+                (folder/name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    realtime.start(app)
+
+
+@app.on_event("shutdown")
+def stop_realtime_display():
+    feed=getattr(app.state,"profit_feed",None)
+    if feed:feed.stop.set()
+
+
+def _profit_response(kind):
+    headers={"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}
+    try:
+        feed=getattr(app.state,"profit_feed",None)
+        if not feed and kind=="profit":
+            from web.profit import report
+            return JSONResponse(report(),headers=headers)
+        from web.profit import identity
+        if not feed or feed.key!=identity() or not feed.cache.get(kind):
+            return JSONResponse({"error":True},status_code=503,headers=headers)
+        return JSONResponse(feed.cache[kind],headers=headers)
+    except Exception:
+        return JSONResponse({"error":True},status_code=503,headers=headers)
+
+
+@app.get("/static/api/profit.json")
+def api_profit():
+    return _profit_response("profit")
+
+
+@app.get("/static/api/pulse.json")
+def api_profit_pulse():
+    return _profit_response("pulse")
+
+
 @app.get("/api/assets/quote")
 def api_asset_quote():
     from web.asset_summary import _schedule
@@ -178,10 +235,64 @@ def api_strategy_comparison():
     return _read("shadow_status")
 
 
+@app.get("/api/strategy-history")
+def api_strategy_history(symbol: str, interval: str, row_id: int = Query(0,ge=0,le=2**63-1),
+                         before: int = Query(0,ge=0,le=2**63-1), episode: str = Query("",max_length=140),
+                         scope: str = "all"):
+    import sqlite3
+    from web import shadow, shadow_history
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    _, selected = manager.selected() if manager is not None else (None,engine)
+    owner = selected._shadow_owner()
+    if not owner or (symbol,interval) != (selected.symbol,selected.interval):
+        return JSONResponse({"error":"当前市场已切换或未连接 Demo"}, status_code=409, headers=headers)
+    if scope not in ("all","trades","signals"):
+        return JSONResponse({"error":"查询条件无效"}, status_code=422, headers=headers)
+    try:
+        result = shadow_history.query(shadow.ROOT, shadow._key(symbol,interval,owner),
+                                      row_id=row_id, before=before, episode=episode, scope=scope)
+    except (sqlite3.Error, OSError, ValueError):
+        return JSONResponse({"error":"历史存档暂时不可读，请稍后重试"}, status_code=503, headers=headers)
+    if result is None:
+        return JSONResponse({"error":"未找到这条存档"}, status_code=404, headers=headers)
+    return JSONResponse(result,headers=headers)
+
+
 @app.get("/api/trading/demo-fills")
 def api_demo_fills():
     mid, current = manager.selected() if manager is not None else (None,engine)
     return dict(demo_fills.history(current.symbol),market_id=mid)
+
+
+@app.api_route("/api/fee-scenarios", methods=["GET", "POST"])
+async def api_fee_scenario(req: Request, symbol: str):
+    """Isolated what-if estimates. A market switch never redirects a save."""
+    headers = {"Cache-Control": "no-store"}
+    if manager is not None:
+        with manager.lock:
+            supported = any(e.source == "binance" and e.symbol == symbol for e in manager.engines.values())
+    else:
+        supported = engine.source == "binance" and engine.symbol == symbol
+    if not supported:
+        return JSONResponse({"error": "合约已切换或未监控，请刷新设置"}, status_code=404, headers=headers)
+    try:
+        update = None
+        if req.method == "POST":
+            if req.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+                return JSONResponse({"error": "请选择 JSON 格式"}, status_code=415, headers=headers)
+            if len(await req.body()) > 4096:
+                raise ValueError
+            update = await req.json()
+            if not isinstance(update, dict):
+                raise ValueError
+        result = await run_in_threadpool(fee_scenarios.scenario, symbol, update=update)
+        return JSONResponse(result, headers=headers)
+    except (ValueError, RecursionError):
+        return JSONResponse({"error": "费用参数无效，请检查数值和单位"}, status_code=422, headers=headers)
+    except fee_scenarios.Conflict:
+        return JSONResponse({"error": "其他页面已修改费用，请重新加载后再填写"}, status_code=409, headers=headers)
+    except OSError:
+        return JSONResponse({"error": "费用文件读写失败，原设置未覆盖"}, status_code=503, headers=headers)
 
 
 @app.get("/api/trading/config")
@@ -359,6 +470,9 @@ def api_stream():
     return StreamingResponse((manager or engine).stream_events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+
+from web.entry_reports import route as entry_route
+app.add_api_route("/static/entry/data/{filename}", entry_route, methods=["GET"], include_in_schema=False)
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 if MOBILE.exists():

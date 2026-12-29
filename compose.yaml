@@ -9,11 +9,16 @@ services:
       WEB_PORT: "8777"
       TZ: Asia/Shanghai
       TRADING_MODE: paper
+      SET_PAIRED_CARDS: "1"
+      ENTRY_SIGNAL_DIR: /run/entry-signal
+      ENTRY_REPORT_DIR: /run/entry-reports
       MULTI_MARKET_ENABLED: "true"
       TRADER_CONFIG_KEY_FILE: /run/trader-local/config.key
     volumes:
       - ./:/app
       - local-key:/run/trader-local
+      - entry-signal:/run/entry-signal
+      - entry-reports:/run/entry-reports:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8777/api/state', timeout=6).close()"]
       interval: 20s
@@ -25,5 +30,33 @@ services:
       options:
         max-size: 20m
         max-file: "3"
+  entry-lab:
+    build: ./entry_lab
+    depends_on:
+      trader:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 144m
+    cpus: 0.35
+    pids_limit: 32
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=12m
+    volumes:
+      - ./episodes_live:/episodes:ro
+      - ./data:/receipts:ro
+      - entry-signal:/mode:ro
+      - entry-reports:/out
+      - entry-state:/state
+    logging:
+      driver: json-file
+      options:
+        max-size: 2m
+        max-file: "2"
 volumes:
   local-key:
+  entry-signal:
+  entry-state:
+  entry-reports:

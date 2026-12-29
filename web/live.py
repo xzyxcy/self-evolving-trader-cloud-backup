@@ -28,8 +28,9 @@ from sim.ai_decider import AIDecider
 from sim.chart_data import _chart_data
 from . import binance_feed as F
 from . import binance_spot as SPOT
-from . import demo_reverse, fill_basis, entry_check
-from .binance_executor import UnfilledLimit
+from . import demo_reverse, demo_resting, fill_basis, entry_check
+from .binance_executor import UnfilledLimit, DemoLimitWait
+from . import demo_liquidity
 from .binance_executor import ExecutionAdapter, ExecutorConfig, BinanceExecutor, _ACCOUNT_LOCK
 from . import trading_config
 from . import heat as HEAT
@@ -38,6 +39,20 @@ from . import tradingview_feed as TV
 from . import live_checkpoint as checkpoint
 
 ROOT = C.ROOT
+_AUTO_REVIEW = (ROOT / "data" / "paired_audit" / "ENABLED").is_file()
+if _AUTO_REVIEW:
+    os.environ.setdefault("SET_PAIRED_CARDS","1")
+
+
+def _schedule_card_review(owner, *, changed=False):
+    if _AUTO_REVIEW and os.getenv("SET_PAIRED_CARDS") == "1" and owner:
+        try:
+            from .card_review import schedule
+            schedule(owner, changed=changed)
+        except Exception:
+            logging.getLogger(__name__).exception("经验卡审核调度失败")
+
+
 LIVE_EP_DIR = ROOT / "episodes_live"
 LIVE_CARDS_DIR = ROOT / "knowledge" / "cards_live"
 BOOT_M15 = 600
@@ -195,34 +210,21 @@ _SOURCE_NAMES = dict(SOURCES)
 
 
 class _BinancePerpFeed:
-    """优先币安永续 REST；网络不可达时临时回退币安现货公共行情。
-
-    回退只影响信号价格；执行器仍绑定原 USDⓈ-M 标的，但回退期间禁止新开仓。
-    """
+    """Only use official USD-M history. Never mix spot or Demo bars into a signal."""
     PRESETS = list(dict.fromkeys([*C.PRESET_SYMBOLS, "NVDAUSDT", "QQQUSDT"]))
 
     def __init__(self):
         self.backend = "binance_fapi"
         self.last_error = ""
-        self._retry_at = 0.0
-        self._forced = os.environ.get("BINANCE_FEED_BACKEND", "auto").strip().lower()
 
     def _use(self, name, *args):
-        if self._forced == "spot_proxy":
-            self.backend = "binance_spot_proxy"
-            self.last_error = "已按配置使用币安现货公共行情作为永续信号"
-            return getattr(SPOT, name)(*args)
-        if self.backend == "binance_fapi" or time.monotonic() >= self._retry_at:
-            try:
-                result = getattr(F, name)(*args)
-                self.backend = "binance_fapi"
-                self.last_error = ""
-                return result
-            except Exception as exc:
-                self.last_error = str(exc)
-                self._retry_at = time.monotonic() + 60
-        self.backend = "binance_spot_proxy"
-        return getattr(SPOT, name)(*args)
+        try:
+            result = getattr(F,name)(*args)
+            self.last_error = ""
+            return result
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise
 
     def klines(self, *args):
         return self._use("klines", *args)
@@ -339,6 +341,9 @@ class LiveEngine:
         if instance_id and heat_cache:
             heat_cache = heat_cache.with_name(f'{prefix}_cache.jsonl')
         spot_cache = heat_cache.with_name(f'{prefix}_spot_cache.jsonl') if heat_cache else None
+        # Never reload depth buckets captured on the old Demo endpoint.
+        if heat_cache:
+            heat_cache = heat_cache.with_name(heat_cache.stem + "_fapi" + heat_cache.suffix)
         self._heat_feeds = {"binance": HEAT.HeatFeed(cache_path=heat_cache),
                             DEFAULT_SOURCE: HEAT.HeatFeed(cache_path=spot_cache, feed=SPOT)}
         self.history: list[dict] = []          # 已结束的实盘局（新的在后）
@@ -363,6 +368,7 @@ class LiveEngine:
         self._save_failed = False
         self._poll_wakeup = threading.Event()
         self._worker_wakeup = threading.Event()
+        demo_resting.init(self)
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
         self._load_history()
@@ -393,7 +399,7 @@ class LiveEngine:
             if self.instance_id == 'default':
                 self._activate_context()
             for name, target in [('live-poll', self._poll_loop), ('market-snapshots', self._capture_loop),
-                                 ('live-ai', self._worker_loop)]:
+                                 ('demo-limit', lambda: demo_resting.watch(self)), ('live-ai', self._worker_loop)]:
                 thread = threading.Thread(target=target, name=f'{name}-{self.instance_id}', daemon=True)
                 self._threads.append(thread)
                 thread.start()
@@ -401,6 +407,7 @@ class LiveEngine:
     def stop(self):
         """删除一路不作废其模拟局；已落盘的检查点、历史和经验卡都保留。"""
         self._stop_event.set()
+        self._rest_wake.set()
         self._poll_wakeup.set()
         self._worker_wakeup.set()
         with self.stream_cond:
@@ -418,7 +425,13 @@ class LiveEngine:
 
     def trading_status(self) -> dict:
         adapter = getattr(self, 'execution_adapter', None)
-        return adapter.status() if adapter is not None else {
+        if adapter is not None:
+            status=adapter.status()
+            if status.get("mode")=="demo" and getattr(self,"source",None)=="binance":
+                status=dict(status,demo_limit_monitor=demo_resting.monitoring(self),
+                            limit_order=demo_resting.public(self))
+            return status
+        return {
             "mode": "paper", "enabled": False, "reason": "执行器未初始化",
             "symbol": self.symbol, "last_error": "",
         }
@@ -427,6 +440,10 @@ class LiveEngine:
         adapter = getattr(self, 'execution_adapter', None)
         if adapter is None:
             return {"ok": False, "error": "执行器未初始化"}
+        if demo_resting.busy(self):
+            self.paused = True
+            if demo_resting.request(self,emergency=True):
+                return {"ok":True,"message":"已请求撤销 Demo 限价单，核对后仅退出实际成交量"}
         if demo_reverse.busy(self):
             self.paused = True
             demo_reverse.request_cancel(self)
@@ -437,7 +454,7 @@ class LiveEngine:
         return result
 
     def _sync_execution(self, previous_position, position, previous_done: bool,
-                        done: bool, episode_id: str):
+                        done: bool, episode_id: str, *, previous_order=None):
         adapter = getattr(self, 'execution_adapter', None)
         if adapter is None or not adapter.enabled:
             return
@@ -455,6 +472,9 @@ class LiveEngine:
                 last["position"]=dataclasses.asdict(position)
                 last.setdefault("extra",{})["half_closed"]=False
         current = dataclasses.asdict(position) if position is not None else None
+        if (current and not before and previous_order and previous_order.kind=="limit"
+                and adapter.config.mode=="demo"):
+            current["_limit_until"]=demo_liquidity.expires(previous_order,self.interval)
         try:
             receipts = adapter.reconcile(before, current, previous_done, done, episode_id)
             if fill_basis.active(self) and self.runner and self.runner.episode_id==episode_id:
@@ -480,13 +500,34 @@ class LiveEngine:
                     self._save_active()
                     return False
                 r.state.position=None
+                r.state.pending=None
                 r.state.risk=0
                 self._intrabar_fill=self._order_window=None
                 step=r.ep.steps[-1]
+                if (isinstance(exc,DemoLimitWait) and previous_order is not None and not r.done
+                        and previous_order.kind=="limit" and adapter.config.mode=="demo"
+                        and time.time()<demo_liquidity.expires(previous_order,self.interval)):
+                    # Only for a pre-submit liquidity miss. No POST, no order ID, no TTL extension.
+                    previous_order._wait_reason=str(exc)
+                    previous_order._probe_qty=exc.quantity
+                    previous_order._probe_after=time.monotonic()+2
+                    r.state.pending=previous_order
+                    if (step.get("extra") or {}).get("intrabar"):
+                        r.ep.steps.pop()
+                    else:
+                        step.update(position=None,pending=dataclasses.asdict(previous_order),
+                            decision=dataclasses.asdict(BarDecision("hold",reason=str(exc))),
+                            extra={"applied":False,"no_fill":True})
+                    adapter._record("已触价，等待 Demo 盘口："+str(exc))
+                    self._save_active()
+                    return False
                 step.update(position=None,pending=None,
                     decision=dataclasses.asdict(BarDecision("cancel",reason=str(exc))),
                     extra={"applied":True,"no_fill":True})
                 r._finish(str(exc))
+                if "-5021" in str(exc):
+                    _LOG.warning("%s %s FOK -5021: flat, no orders, skipped entry; monitoring continues",
+                                 self.symbol, episode_id)
                 adapter._record(str(exc))
                 self._save_active()
             return False
@@ -506,14 +547,17 @@ class LiveEngine:
 
     # Backward-compatible private name used by older tests/integrations.
     def _sync_demo_execution(self, previous_position, position, previous_done: bool,
-                             done: bool, episode_id: str):
-        return self._sync_execution(previous_position, position, previous_done, done, episode_id)
+                             done: bool, episode_id: str, *, previous_order=None):
+        return self._sync_execution(previous_position, position, previous_done, done, episode_id,
+                                    previous_order=previous_order)
 
     def trading_config_status(self):
         return trading_config.public_status()
 
     def apply_trading_config(self):
         """Rebind this engine after credentials/mode are saved by the manager."""
+        if demo_resting.busy(self):
+            return dict(ok=False,error="请先暂停并等待 Demo 预挂单对账完成")
         adapter = getattr(self, 'execution_adapter', None)
         if adapter is None:
             return {'ok': False, 'error': '执行器未初始化'}
@@ -559,6 +603,10 @@ class LiveEngine:
         if len(m) < C.WARMUP_BARS or h.empty:
             raise RuntimeError(f"{self.symbol} 历史行情不足，等待至少 {C.WARMUP_BARS} 根主周期 K 线")
         m, h = F.add_indicators(m, self.interval), F.add_indicators(h, self.high_interval)
+        if self.source=="binance":
+            high_sec=C.TF_SECONDS[self.high_interval]
+            if int(h.time.iloc[-1])+high_sec != (int(m.time.iloc[-1])+self.tf_sec)//high_sec*high_sec:
+                raise RuntimeError("合约主图与大周期初始化不一致")
         price = fm["close"] if fm else float(m["close"].iloc[-1])
         if self._stop_event.is_set():
             return
@@ -576,21 +624,28 @@ class LiveEngine:
         with self.lock:
             if self._checkpoint_path and self._checkpoint_path.exists():
                 try:
-                    m = checkpoint.restore(self, self._checkpoint_path, m)
+                    m = checkpoint.restore(self, self._checkpoint_path, m, official=self.source=="binance",forming=fm)
                     self._restored_id = self.runner.episode_id
                 except Exception as exc:
                     self.runner = self.ai = None
                     raise RuntimeError(f'恢复原模拟局失败，暂停开新局：{exc}') from exc
             self.m15, self.h1 = m, h
             self.forming, self.forming_h1 = fm, fh
+            if self.source=="binance" and self.runner and self._restored_id:
+                self._save_active()
             self.price = price
             self.error = ""
             self.connectivity_failed = False
         adapter = getattr(self, 'execution_adapter', None)
         if adapter is not None and adapter.enabled:
             try:
-                if not demo_reverse.pending_recovery(self) and not self._reconcile_demo_flat(restoring=True):
+                if demo_resting.busy(self):
+                    self._rest_wake.set()
+                elif not demo_reverse.pending_recovery(self) and not self._reconcile_demo_flat(restoring=True):
                     position = self.runner.state.position if self.runner is not None else None
+                    if position is not None and self.runner.ep and adapter.config.mode=="demo":
+                        adapter._opening_client=next(((s.get("extra") or {}).get("venue_client_id","")
+                            for s in self.runner.ep.steps if (s.get("decision") or {}).get("action")=="filled"),"")
                     adapter.on_restore(position, self.runner.episode_id if self.runner is not None else "")
                     fill_basis.restore(self)
                     if self.runner and position is None and self.runner.state.pending:
@@ -786,8 +841,10 @@ class LiveEngine:
                     try:
                         minutes, _ = _FEEDS[source].klines(symbol, '1m', 180)
                         data['flow'] = tradeflow.features(minutes, '1m')
+                    except F.FeedVerification as exc:
+                        _LOG.warning("%s 1m 成交数据本轮未确认，下轮重试：%s", symbol, exc)
                     except Exception:
-                        _LOG.exception('分钟成交数据不可用')
+                        _LOG.exception('%s 分钟成交数据不可用', symbol)
                     if stream is not None:
                         data['book'] = stream.snapshot()
                 if heat_on and heat is not None and heat.symbol == symbol:
@@ -799,6 +856,8 @@ class LiveEngine:
                     except Exception:
                         _LOG.exception('成交分布不可用')
                 if data and not self._stop_event.is_set() and key == (self.source, self.symbol, self.interval, self.orderflow_on, self.heat_ai_on):
+                    if source=="binance":
+                        data["analysis_source"]="fapi.binance.com"
                     storage.save(source, symbol, interval, time.time_ns() // 1000000, data)
             except Exception:
                 _LOG.exception('市场快照采集失败')
@@ -814,7 +873,8 @@ class LiveEngine:
         now = time.time_ns() // 1000000
         cutoff = now if close <= now / 1000 < close + period else close * 1000
         data = context.at_close(self.source, self.symbol, self.interval, cutoff, period,
-                                flow=self.orderflow_on, heat=self.heat_ai_on)
+                                flow=self.orderflow_on, heat=self.heat_ai_on,
+                                required_origin="fapi.binance.com" if self.source=="binance" else None)
         if self.orderflow_on:
             tf_flow = tradeflow.features(frame, self.interval)
             if tf_flow.get('available'):
@@ -882,18 +942,30 @@ class LiveEngine:
             m, fm = self._feed.klines(self.symbol, self.interval, 200)
             fresh = m[m["time"] > last_t]
         updated = previous
-        if len(fresh):
+        if self.source=="binance":
+            updated = F.primary_quotes.merge(previous,m,self.interval,F.add_indicators)
+        elif len(fresh):
             if self.source in ('binance', 'binance_spot') and any(
                     int(t) != last_t + i * self.tf_sec for i, t in enumerate(fresh.time, 1)):
                 raise RuntimeError('行情存在缺口，保留当前模拟局并等待补齐')
             base = previous.drop(columns=['atr', 'ema20', 'close_time'], errors='ignore')
             updated = F.add_indicators(pd.concat([base, fresh], ignore_index=True), self.interval)
+        if self.source=="binance" and len(fresh) and len(m)<200:
+            # Check a broader overlap at each close without queuing any old candle twice.
+            expanded, newest = self._feed.klines(self.symbol,self.interval,200)
+            if int(expanded.time.iloc[-1]) != int(m.time.iloc[-1]):
+                raise RuntimeError("行情复核跨越收盘，下一轮重试")
+            updated=F.primary_quotes.merge(previous,expanded,self.interval,F.add_indicators)
+            fm=newest
         refresh_high = len(fresh) > 0 or h1_tick <= 0
         if refresh_high:
             h, fh = self._feed.klines(self.symbol, self.high_interval, BOOT_H1)
             if h.empty:
                 raise RuntimeError("大周期无已收盘 K 线")
             h = F.add_indicators(h, self.high_interval)
+            if self.source=="binance" and int(h.time.iloc[-1])+C.TF_SECONDS[self.high_interval] != (
+                    int(updated.time.iloc[-1])+self.tf_sec)//C.TF_SECONDS[self.high_interval]*C.TF_SECONDS[self.high_interval]:
+                raise RuntimeError("合约主图与大周期收盘时点不一致")
             h1_tick = 2 if self.source == "tradingview" else 20
         price = fm["close"] if fm else float(updated["close"].iloc[-1])
         # 指标和大周期成功后才一起提交主图游标与决策队列，失败留待下轮补抓。
@@ -949,6 +1021,7 @@ class LiveEngine:
 
     def _poll_loop(self):
         h1_tick = 0
+        failures = 0
         while not self._stop_event.is_set():
             self._poll_wakeup.clear()
             try:
@@ -962,13 +1035,21 @@ class LiveEngine:
                     h1_tick = 2 if self.source == "tradingview" else 20
                     continue
                 h1_tick = self._poll_market(h1_tick)
+                if failures:
+                    _LOG.warning("%s %s 行情已恢复，之前连续失败 %d 次", self.symbol, self.interval, failures)
+                    failures = 0
                 self._shadow_tick()
             except Exception as e:
+                failures += 1
+                if failures in (1,3) or failures % 30 == 0:
+                    _LOG.warning("%s %s 行情重试 #%d (%s)", self.symbol, self.interval,
+                                 failures, type(e).__name__)
                 name = _SOURCE_NAMES[self.source]
                 with self.lock:
                     self.error = f"{name}行情获取失败：{e}"
                     self.connectivity_failed = (
-                        (self.source == "binance" and isinstance(e, F.FeedUnavailable))
+                        (self.source == "binance" and isinstance(e, F.FeedUnavailable)
+                         and not isinstance(e, F.FeedVerification))
                         or (self.source == "tradingview" and isinstance(e, TV.FeedUnavailable))
                     )
             delay = 15 if self.source == "tradingview" else (5 if self.m15 is None else POLL_SEC)
@@ -1017,6 +1098,8 @@ class LiveEngine:
         if getattr(self, '_save_failed', False):
             with self.lock:
                 self._save_active()
+        if demo_resting.sync(self):
+            return .5
         if not demo_reverse.busy(self) and self._reconcile_demo_flat():
             return 0
         if fill_basis.resume(self):
@@ -1086,9 +1169,12 @@ class LiveEngine:
             if self.queue and self.queue[0] == j:
                 self.queue.popleft()
             self._save_active()
+        if demo_resting.sync(self):
+            self._set_busy(False)
+            return .5
         synced = self._sync_demo_execution(
             previous_position, self.runner.state.position,
-            previous_done, self.runner.done, self.runner.episode_id,
+            previous_done, self.runner.done, self.runner.episode_id, previous_order=previous_order,
         )
         self._set_busy(False)
         if synced is not False and not passive:
@@ -1236,6 +1322,8 @@ class LiveEngine:
                     self._order_window = {'time': stamp + self.tf_sec, 'baseline': dict(self.forming or {}),
                                           'bar': None}
                 self._save_active()
+            if demo_resting.sync(self):
+                return
             self._notify_step_events(
                 previous_order=previous_order,
                 previous_position=previous_position,
@@ -1249,6 +1337,26 @@ class LiveEngine:
     def _check_live_execution(self, df) -> bool:
         """盘中实时检测挂单成交与止盈止损结算（不等当前未收盘 K 线结束）。"""
         observed=self.runner
+        if demo_resting.busy(self) or (observed and not observed.state.position and
+                demo_resting.manages(self,observed.state.pending)):
+            return False
+        # Probe only after an eligible touch, outside the UI lock. Recheck identity on return.
+        candidate=None
+        if (observed and not observed.done and observed.state.pending and not observed.state.position
+                and observed.state.pending.kind=="limit" and fill_basis.active(self)
+                and self.execution_adapter.config.mode=="demo"):
+            from sim.engine import _fill_pending
+            with self.lock:
+                if self.paused or self.queue or not self.forming or self.switch_req or self.error:
+                    return False
+                candidate=observed.state.pending
+                window=self._order_window
+                stamp=int(self.forming["time"])
+                bar=window["bar"] if window and window["time"]==stamp else self.forming
+                if not bar or not _fill_pending(candidate,bar):
+                    return False
+            if not demo_liquidity.probe(self,candidate):
+                return False
         sample=None
         if (observed and not observed.done and observed.state.position and fill_basis.active(self)
                 and getattr(self,"forming",None) and not self.queue):
@@ -1262,6 +1370,9 @@ class LiveEngine:
             last_closed_t = int(df['time'].iloc[-1])
             fm_t = int(fm['time'])
             if fm_t <= last_closed_t:
+                return False
+            if candidate is not None and (observed is not r or r.state.pending is not candidate
+                    or stamp!=fm_t or self.switch_req or self.error):
                 return False
             st = r.state
             if st.position is None and st.pending is None:
@@ -1320,7 +1431,7 @@ class LiveEngine:
         if changed:
             if self._sync_demo_execution(
                 previous_position, r.state.position,
-                previous_done, r.done, r.episode_id,
+                previous_done, r.done, r.episode_id, previous_order=previous_order,
             ) is False:
                 return changed
             self._notify_step_events(
@@ -1430,6 +1541,15 @@ class LiveEngine:
         self.ai = AIDecider(card_provider=scoped_cards,
                             around_time=int(df["time"].iloc[last_idx]),
                             max_tokens_plan=None, max_tokens_decide=None)
+        if (os.getenv("SET_PAIRED_CARDS") == "1" and self.source == "binance"
+                and provider is CARDS.pick_cards_text
+                and getattr(getattr(self, "execution_adapter", None), "enabled", False)
+                and self._shadow_owner()):
+            from sim.paired_cards import Pairing
+            self.ai._pairing = Pairing(self)
+            _schedule_card_review(self.ai._pairing.owner)
+            if _AUTO_REVIEW:
+                _LOG.info("Demo paired card review enabled for %s %s",self.symbol,self.interval)
         self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
         self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
         self.ai.stream_end = self._flush_stream
@@ -1449,6 +1569,8 @@ class LiveEngine:
             # Non-zero fallback for pre-upgrade positions without a recorded fee.
             self.runner.costs=entry_check.ExecutionCosts(commission=4.)
         self.runner.await_exchange = lambda: fill_basis.active(self)
+        self.runner.pending_gate = lambda order: (not demo_resting.manages(self,order)
+                                                  and demo_liquidity.probe(self,order))
 
     def _new_episode_at(self, df, last_idx: int):
         """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
@@ -1652,6 +1774,8 @@ class LiveEngine:
         left_binance = current["source"] in _BINANCE_SOURCES and target not in _BINANCE_SOURCES
         entered_binance = current["source"] not in _BINANCE_SOURCES and target in _BINANCE_SOURCES
         with self.lock:
+            if demo_resting.busy(self):
+                return {"ok":False,"error":"请暂停并等待 Demo 预挂单撤销或接管后再切换"}
             self.switch_req = {"source": target, "symbol": sym, "interval": iv, "analyze_now": analyze_now}
             if left_binance:
                 self.heat_ai_on = False
@@ -1765,6 +1889,9 @@ class LiveEngine:
                     c['source'], c['interval'] = self.source, self.interval
                 # 实盘卡和回测卡写进同一个卡库 knowledge/cards/（不再分 cards_live）
                 CARDS.save_cards(new_cards)
+                if new_cards:
+                    _schedule_card_review(getattr(getattr(self.ai, "_pairing", None), "owner", None),
+                                          changed=True)
             except Exception as exc:
                 raise RuntimeError(f'经验卡写入失败，保留原局重试：{exc}') from exc
         with self.lock:
@@ -1842,15 +1969,26 @@ class LiveEngine:
     @staticmethod
     def _summary(d: dict) -> dict:
         meta = d.get("meta", {})
+        steps = _compact_steps(d.get("steps", []), d["episode_id"])
+        if meta.get("exchange_reconciled"):
+            for row,raw in zip((v for v in steps if v.get("action")=="filled"),
+                               (v for v in d["steps"] if (v.get("decision") or {}).get("action")=="filled")):
+                extra=raw.get("extra") or {}
+                if not ((raw.get("position") or {}).get("venue_qty") or extra.get("planned_entry")
+                        or extra.get("venue_order_id")):
+                    row.update(action="unconfirmed",filled_at=None,entry=extra.get("filled_at"),
+                               reason="本地触价，未确认交易所成交，随后已对账为空仓。")
         return {"episode_id": d["episode_id"], "cycle": d.get("cycle"),
                 "market": (meta.get("source"), d.get("symbol"), meta.get("interval", "15m")),
                 "outcome": d.get("outcome"), "R": d.get("result_R"),
                 "upper": d.get("upper"), "lower": d.get("lower"),
-                "steps": _compact_steps(d.get("steps", []), d["episode_id"])}
+                "steps": steps}
 
     # ---------------- 给页面的数据 ----------------
     def toggle_pause(self) -> bool:
         self.paused = not self.paused
+        if self.paused and demo_resting.busy(self):
+            demo_resting.request(self)
         return self.paused
 
     def state(self) -> dict:
@@ -1874,6 +2012,13 @@ class LiveEngine:
             )
             if r and not r.ep and r.skip_events:
                 steps = [_compact(s, r.episode_id) for s in r.skip_events]
+            waiting = bool(st and st.position and not st.position.venue_qty and fill_basis.active(self)
+                           and self.execution_adapter.config.mode=="demo")
+            if waiting:
+                for step in steps:
+                    if step.get("action")=="filled":
+                        step.update(action="confirming",entry=step.get("filled_at"),filled_at=None,
+                                    reason="价格已触及，等待币安成交回执与实际均价。")
             market = (f"{self.source}_live", self.symbol, self.interval)
             history = [h for h in self.history if h.get("market") == market]
             last_dec = next((s for s in reversed(steps) if s["kind"] == "decision" and not s.get('offline')), None)
@@ -1912,6 +2057,7 @@ class LiveEngine:
                 "connectivity_failed": self.connectivity_failed,
                 "feed_notice": self.feed_notice,
                 "feed_backend": getattr(self._feed, "backend", self.source),
+                "analysis_source": "fapi.binance.com" if self.source=="binance" else self.source,
                 "trading": self.trading_status(),
                 "ai": {"paused": self.paused, "busy": self.ai_busy, "task": self.ai_task,
                        "phase": r.phase if r else "planning",
@@ -1943,9 +2089,23 @@ class LiveEngine:
         if st is None:
             return None, None, False
         if st.position:
+            if (fill_basis.active(self) and self.execution_adapter.config.mode=="demo"
+                    and not st.position.venue_qty):
+                p=st.position
+                return None,dict(kind=p.entry_kind,side=p.side,entry=p.entry,sl=p.sl,tp1=p.tp1,tp2=p.tp2,
+                                 execution_note="已触价，等待币安成交确认",confirming=True),False
             pend = (dataclasses.asdict(st.pending)
                     if (st.pending is not None and st.pending.side != st.position.side) else None)
             return _pos(st.position, self.price, st.risk), pend, False
+        info=demo_resting.public(self)
+        if info and demo_resting.busy(self):
+            # Display the broker order even if AI just proposed cancelling/replacing it.
+            pending=dict(getattr(self,"_rest_signal",{}) or
+                         (dataclasses.asdict(st.pending) if st.pending else {}))
+            if pending:
+                pending.update(info)
+                pending.update(entry=info.get("venue_price",pending.get("entry")),side=info.get("venue_side",pending.get("side")))
+                return None,pending,False
         if st.pending is None:
             return None, None, False
         if self.forming and not self.queue and not self.ai_busy and not fill_basis.active(self):
@@ -1957,7 +2117,13 @@ class LiveEngine:
             if bar is not None and _fill_pending(o, bar):
                 p = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
                 return _pos(p, self.price, abs(o.entry - o.sl)), None, True
-        return None, dataclasses.asdict(st.pending), False
+        pending=dataclasses.asdict(st.pending)
+        if demo_resting.manages(self,st.pending):
+            pending.update(venue_state="待提交",execution_note="等待 Demo 入场检查与委托确认")
+        why=getattr(st.pending,"_wait_reason","")
+        if why:
+            pending["execution_note"]="已触价，"+why+"。保留原限价，等待可成交盘口。"
+        return None, pending, False
 
     def bars(self) -> dict:
         with self.lock:

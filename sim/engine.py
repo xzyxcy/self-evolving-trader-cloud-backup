@@ -432,6 +432,7 @@ class EpisodeRunner:
         self.use_ticks = use_ticks
         self.entry_guard = None
         self.await_exchange = None
+        self.pending_gate = None  # optional venue readiness, only wired on live monitors
         self.episode_id = episode_id
         self.ep: Episode | None = None
         self.done = False
@@ -789,7 +790,8 @@ class EpisodeRunner:
             bar = df.iloc[j]
 
         # 再判挂单是否成交；只用成交后可确认的走势推进当根出场。
-        if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):
+        if (st.position is None and st.pending is not None and _fill_pending(st.pending, bar)
+                and (self.pending_gate is None or self.pending_gate(st.pending))):
             o = st.pending
             st.risk = abs(o.entry - o.sl)
             st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk, entry_kind=o.kind,

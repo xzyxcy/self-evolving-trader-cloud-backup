@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+<title>入场经验 · Self-Evolving Trader</title>
+<link rel="icon" href="/static/logo.svg">
+<link rel="stylesheet" href="lab.css?v=1">
+<script defer src="lab.js?v=1"></script>
+</head>
+<body><main>
+<header><div><a href="/" id="home">← 交易看板</a><a href="../profit.html" id="profit">累计盈利</a></div><span id="stamp" role="status">同步中…</span></header>
+<section class="intro">
+<div><h1>入场经验 <small>币安 Demo</small></h1>
+<p>同一笔挂单，换个价格或多等几根 K 线，结果会怎样？</p></div>
+<div class="mode"><span id="learning">读取中</span><span>AI 引用已关闭</span></div>
+</section>
+<div id="note" role="status" hidden></div>
+<div id="stats"></div>
+<div class="toolbar">
+<nav aria-label="查看记录">
+<button data-tab="review" aria-pressed="true">影子复盘</button>
+<button data-tab="tracking" aria-pressed="false">正在跟踪</button>
+<button data-tab="cards" aria-pressed="false">入场经验卡</button>
+</nav>
+<div class="filters">
+<select id="symbol" aria-label="交易品种"><option value="">全部品种</option></select>
+<select id="label" aria-label="复盘结论"><option value="">全部结论</option></select>
+<select id="range" aria-label="样本来源"><option value="">全部来源</option><option value="forward">上线后</option><option value="history">历史回放</option></select>
+</div></div>
+<div id="desc"></div>
+<div id="rows"></div>
+<button id="more" hidden>查看更多记录</button>
+<details id="missing" hidden><summary></summary><div></div></details>
+<details class="guide"><summary>怎么读这份复盘</summary><div>
+<p><b>六种选择</b>　保留原价、靠近市价 0.2 或 0.4 ATR、未成交时在第 3 和第 5 根收盘改价、原价多等 3 根、放弃。改价最多缩短当时距离的 80%，止损和两个目标价固定。改价后按原始风险和名义金额上限缩量。</p>
+<p><b>统一口径</b>　按 Demo 已收盘的 1 分钟 K 线模拟，最多持有 80 根策略周期。第一目标平半仓，余仓移到保本。1R 是这条路线入场到止损的初始风险。净 R 和估算 USDT 已计入信号时的双边手续费、点差、滑点和资金费估计。实际成交看回执，影子结果不能当作账户利润。</p>
+<p><b>保守筛选</b>　只触价未穿透、同分钟内先后不明、部分成交或回执不一致都不发卡。先判断延长等待，改价类结论需至少两个不同的合规价格同向，净差至少 0.5R。每个机会最多一张卡。</p>
+<p><b>后续验证</b>　仅限同品种、周期、方向、形态和挂单类型的后续相似机会，时间段不重叠。只验证卡片原先选定的路线，差异不足 0.25R 不投票。支持至少 20 次、有效证据覆盖至少 10 天、支持不少于反对的 3 倍且累计改善至少 1R 才进入人工评估。反对比支持多 3 次暂停，多 6 次归档。</p>
+<p>历史回放不发卡、不计票。所有时间用北京时间。这里只观察，无法下单，也不会修改策略。</p>
+</div></details>
+<footer>SELF-EVOLVING TRADER　 /　 入场研究</footer>
+</main></body></html>

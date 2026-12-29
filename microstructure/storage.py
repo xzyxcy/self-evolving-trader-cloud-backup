@@ -7,6 +7,10 @@ import operator
 import os
 from pathlib import Path
 import sqlite3
+import time
+import threading
+
+_snapshot_writer = threading.Lock()
 
 _DEFAULT = Path(__file__).resolve().parents[1] / 'data' / 'market_snapshots.sqlite3'
 BAR_COLUMNS = ['time', 'open', 'high', 'low', 'close', 'tick_volume',
@@ -47,9 +51,20 @@ def save(source, symbol, interval, available_ms, data):
     if not isinstance(data, dict):
         raise TypeError('snapshot must be a dictionary')
     payload = json.dumps(data, allow_nan=False, ensure_ascii=False, separators=(',', ':'))
-    with _connect(write=True) as db:
-        db.execute('INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?,?)',
-                   (*_key(source, symbol, interval), operator.index(available_ms), payload))
+    row = (*_key(source, symbol, interval), operator.index(available_ms), payload)
+    # All local capture threads share one SQLite writer. Keep the original
+    # observation time on retry and never replace a newer observation.
+    with _snapshot_writer:
+        for attempt in range(2):
+            try:
+                with _connect(write=True) as db:
+                    db.execute('INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?,?)', row)
+                return
+            except sqlite3.OperationalError as exc:
+                if attempt or getattr(exc, 'sqlite_errorcode', 0) & 255 not in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                time.sleep(.25)
 
 
 def latest(source, symbol, interval, asof_ms):

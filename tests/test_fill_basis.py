@@ -5,12 +5,12 @@ from web.asset_summary import current_realized
 from sim.engine import Position, _final_R
 
 def test_nvda():
-    p=Position("sell",101.20,102.00,100.17,99.50)
-    b.update_entry(p,100.6237129,4.81)
-    assert p.tp1==pytest.approx(99.5937129)
-    b.partial(p,100.75,2.4)
-    assert p.realized_R*p.initial_risk*4.81==pytest.approx(-.30308904)
-    assert _final_R(p,100,p.initial_risk,"TP2")*p.initial_risk*4.81==pytest.approx(-.30308904+.6237129*2.41)
+    p=Position("sell",140.35,141.10,139.32,138.88)
+    b.update_entry(p,139.5537129,6.41)
+    assert p.tp1==pytest.approx(138.5237129)
+    b.partial(p,139.68,3.2)
+    assert p.realized_R*p.initial_risk*6.41==pytest.approx(-.40411872)
+    assert _final_R(p,139,p.initial_risk,"TP2")*p.initial_risk*6.41==pytest.approx(-.40411872+.5537129*3.21)
 
 def test_long():
     p=Position("buy",100,95,110,115)

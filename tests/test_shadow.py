@@ -32,7 +32,7 @@ def test_shadow_independent_persist_and_dedupe(tmp_path,monkeypatch):
     monkeypatch.setattr(ai_decider.AIDecider,"decide",decision)
     df=pd.DataFrame([dict(time=i*900,open=100,high=102,low=99,close=100,atr=1,ema20=100,tick_volume=10) for i in range(220)])
     def bar(n):
-        return shadow.process(("BTCUSDT","15m",df.iloc[:n],df,{},False,"fixture",1700000000))
+        return shadow.process(("BTCUSDT","15m",df.iloc[:n],df,{},False,"fixture",1798200000))
     assert bar(200)["bars"]==1
     assert bar(200)["bars"]==1 and plan.call_count==1
     assert bar(201)["pending"]["entry"]==98
@@ -60,5 +60,5 @@ def test_shadow_no_future_and_model_isolation(tmp_path,monkeypatch):
         assert len(frame)==200 and not self.stream_factory
         return engine.ZonePlan("震荡区间",102,98,"fixture",skip=3)
     monkeypatch.setattr(ai_decider.AIDecider,"plan",plan)
-    x=shadow.process(("BTCUSDT","15m",df.iloc[:200],df,{},False,"fixture",1700000000))
+    x=shadow.process(("BTCUSDT","15m",df.iloc[:200],df,{},False,"fixture",1798200000))
     assert x["skip"]==3 and feed.H1_PROVIDER is prev

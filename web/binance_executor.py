@@ -23,15 +23,25 @@ from urllib.parse import urlencode
 
 import httpx
 
-from . import trading_config, demo_fills
+from . import trading_config, demo_fills, demo_liquidity
 
 
 class UnfilledLimit(Exception):
     """Confirmed terminal FOK without a fill or an open position."""
 
 
+class DemoLimitWait(UnfilledLimit):
+    """No order POST attempted. The exact local intent may continue until original expiry."""
+    def __init__(self, reason, quantity):
+        super().__init__(reason)
+        self.quantity = quantity
+
+
 class BinanceAPIError(RuntimeError):
-    """币安接口返回错误。"""
+    """Keep the exchange code separate from diagnostic text."""
+    def __init__(self, message="", *, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class RiskBlocked(RuntimeError):
@@ -196,7 +206,7 @@ class BinanceExecutor:
         if response.status_code >= 400 or (isinstance(data, dict) and data.get("code") not in (None, 200, 201, "200", "201")):
             code = data.get("code") if isinstance(data, dict) else response.status_code
             msg = data.get("msg") if isinstance(data, dict) else response.text[:200]
-            raise BinanceAPIError(f"币安 {self.environment_label} 拒绝请求：{code} {msg}")
+            raise BinanceAPIError(f"币安 {self.environment_label} 拒绝请求：{code} {msg}", code=code if isinstance(data, dict) else None)
         return data
 
     def ping(self) -> int:
@@ -398,14 +408,21 @@ class BinanceExecutor:
             import json
             owner = demo_fills.owner_for("demo", self.config.api_key)
             held = {r["symbol"] for r in rows}
-            for pending in (Path(__file__).resolve().parents[1]/"episodes_live").glob(".*.reversal"):
+            folder=Path(__file__).resolve().parents[1]/"episodes_live"
+            for pending in [*folder.glob(".*.reversal"),*folder.glob(".*.resting")]:
                 try:
                     journal = json.loads(pending.read_text())
                 except FileNotFoundError:
                     continue
-                if journal["owner"]==owner and journal["stage"]=="entry_sent" and journal["symbol"] not in held:
+                if journal["owner"]!=owner or journal["stage"]!="entry_sent" or journal.get("flat") or journal.get("zero"):
+                    continue
+                if pending.suffix==".resting" and journal["symbol"] in held:
+                    # During a partial fill, reserve the whole unfilled remainder too.
+                    current=sum(abs(float(r["positionAmt"])) for r in rows if r["symbol"]==journal["symbol"])
+                    reserved_notional+=max(0.,float(journal["qty"])-current)*float(journal["entry"])
+                if journal["symbol"] not in held:
                     if journal["symbol"]==self.symbol:
-                        raise RiskBlocked("该品种已挂交易所反向委托")
+                        raise RiskBlocked("该品种已挂交易所反向委托" if pending.suffix==".reversal" else "该品种已挂交易所限价委托")
                     reserved_count += 1
                     reserved_notional += float(journal["qty"])*float(journal["entry"])
         if len(rows)+reserved_count >= self.config.max_open_positions:
@@ -644,12 +661,50 @@ class ExecutionAdapter:
         raise RiskBlocked(f'{self.environment_label} 已提交开仓，但持仓或止损未确认，已暂停以便核对')
 
 
+    def _confirm_rejected_demo_open(self):
+        """A rejected FOK has no order-history row. Confirm the account, never repeat POST."""
+        ex = self._require()
+        if (self.config.mode != "demo" or ex.config.mode != "demo" or
+                ex.symbol != self.config.symbol or self.config.base_url.rstrip("/") != "https://demo-fapi.binance.com"
+                or ex.config.base_url.rstrip("/") != self.config.base_url.rstrip("/")):
+            return False
+
+        def flat():
+            rows = ex.all_positions()
+            if not isinstance(rows, list):
+                return False
+            for row in rows:
+                if not isinstance(row, dict) or not row.get("symbol"):
+                    return False
+                if row["symbol"] == ex.symbol:
+                    amount = Decimal(str(row["positionAmt"]))
+                    if not amount.is_finite() or amount != 0:
+                        return False
+            return True
+
+        if not flat():
+            return False
+        orders = ex.open_orders()
+        if not isinstance(orders, list) or orders:
+            return False
+        algos = ex._request("GET", "/fapi/v1/openAlgoOrders", {"symbol": ex.symbol}, signed=True)
+        return isinstance(algos, list) and not algos and flat()
+
     def _market_fill(self, client_id, *, limit=None, **params):
         ex = self._require()
         try:
             request = {"type":"MARKET"} if limit is None else {"type":"LIMIT","price":limit,"timeInForce":"FOK"}
             reply = ex.place_order(**request, newClientOrderId=client_id, **params)
         except BinanceAPIError as exc:
+            if (self.config.mode == "demo" and limit is not None and client_id.startswith("set-open-")
+                    and "reduceOnly" not in params and exc.code in (-5021, "-5021")):
+                try:
+                    clear = self._confirm_rejected_demo_open()
+                except Exception as check:
+                    raise RiskBlocked("Demo FOK 拒单 -5021，账户复核失败，暂停核对") from check
+                if not clear:
+                    raise RiskBlocked("Demo FOK 拒单 -5021，未确认空仓和无挂单，暂停核对") from exc
+                raise UnfilledLimit("Demo 限价未能立即全部成交（-5021），已核实空仓且无挂单，放弃本单，继续监控") from exc
             if '网络请求失败' not in str(exc) and '非 JSON' not in str(exc):
                 raise
             reply = {}
@@ -667,6 +722,22 @@ class ExecutionAdapter:
                 or Decimal(str(reply.get('executedQty', 0))) != Decimal(params['quantity'])):
             raise RiskBlocked('委托未确认全部成交，暂停核对订单')
         return dict(reply,clientOrderId=client_id,side=params["side"],symbol=ex.symbol)
+
+    def check_entry_gap(self,side,atr,*,reverse_stop=None):
+        if self.config.mode != "demo":
+            return
+        from . import primary_quotes, binance_feed
+        try:
+            ex=self._require()
+            if (self.config.base_url.rstrip("/") != primary_quotes.DEMO or
+                    ex.config.mode!="demo" or ex.config.base_url.rstrip("/") != primary_quotes.DEMO
+                    or ex.symbol!=self.config.symbol):
+                raise ValueError("Demo 执行环境或品种不符")
+            return primary_quotes.check_gap(binance_feed._client,ex.symbol,side,atr,
+                                             reverse_stop=reverse_stop)
+        except Exception as exc:
+            reason=str(exc) if isinstance(exc,ValueError) else "无法取得有效双端报价"
+            raise RiskBlocked("[入场价差复核] "+reason) from exc
 
     def open_position(self, position: dict, episode_id: str) -> dict | None:
         if not self.trade_allowed:
@@ -696,7 +767,22 @@ class ExecutionAdapter:
             atr = position.get("atr")
             quantity = (ex.quantity_for_risk(entry, stop, checks["equity"], atr=atr)
                         if atr is not None else ex.quantity_for_risk(entry, stop, checks["equity"]))
-            ex.set_leverage()
+            try:
+                gap_atr=position.get("signal_atr") or atr
+                checked=self.check_entry_gap(position["side"],gap_atr)
+                ex.set_leverage()
+                if checked is not None and not 0<=time.time()-checked<=1:
+                    checked=self.check_entry_gap(position["side"],gap_atr)
+            except RiskBlocked as exc:
+                if str(exc).startswith("[入场价差复核]"):
+                    raise UnfilledLimit(str(exc)) from exc
+                raise
+            if limit is not None:
+                why = demo_liquidity.reason(ex.symbol, position["side"], limit, quantity)
+                if "_limit_until" in position and time.time() >= position["_limit_until"]:
+                    raise UnfilledLimit("限价单到期，未提交到 Demo")
+                if why or (checked is not None and not 0 <= time.time()-checked <= 1):
+                    raise DemoLimitWait(why or "价差复核已过时，等待新报价", quantity)
             tag = self._tag(episode_id)
             result = self._market_fill(f'set-open-{tag}', limit=limit, quantity=quantity,
                                        side='BUY' if position['side'] == 'buy' else 'SELL')
@@ -713,7 +799,8 @@ class ExecutionAdapter:
                     self.position_error = str(exc)
             return result
         except Exception as exc:
-            self._record(f"{self.environment_label} 开仓失败", str(exc))
+            if not isinstance(exc,UnfilledLimit):
+                self._record(f"{self.environment_label} 开仓失败", str(exc))
             raise
 
     def partial_close(self, position: dict) -> dict | None:
@@ -746,8 +833,26 @@ class ExecutionAdapter:
             quantity = ex.floor_quantity(float(amount / 2))
             if not 0 < Decimal(quantity) < amount:
                 raise RiskBlocked('无法按最小交易单位减半')
-            result = self._market_fill(f'set-tp1-{int(time.time() * 1000)}', limit=limit, quantity=quantity,
-                              side='SELL' if position['side'] == 'buy' else 'BUY', reduceOnly='true')
+            exit_side = 'sell' if position['side']=='buy' else 'buy'
+            if limit is not None:
+                why = demo_liquidity.reason(ex.symbol,exit_side,limit,quantity)
+                if why:
+                    raise UnfilledLimit(why)
+            try:
+                result = self._market_fill(f'set-tp1-{int(time.time() * 1000)}', limit=limit, quantity=quantity,
+                                          side=exit_side.upper(), reduceOnly='true')
+            except BinanceAPIError as exc:
+                if (limit is None or self.config.mode!='demo' or exc.code not in (-5021,'-5021')
+                        or not getattr(self,'_episode_tag',None)):
+                    raise
+                # Reduce-only FOK refused. Require same size, basis and original stop before waiting.
+                current=self._demo_position(position['side'],amount)
+                if current is None or Decimal(str(current['entryPrice']))!=basis:
+                    raise RiskBlocked('Demo 减仓拒绝后原仓不一致，暂停核对') from exc
+                if not position.get('_prior_stop'):
+                    raise RiskBlocked('Demo 减仓拒绝后无法确认原止损，暂停核对') from exc
+                self._demo_stop(position['_prior_stop'],self._episode_tag,amount,restore=True)
+                raise UnfilledLimit('Demo 减仓未成交，保留原仓和保护止损') from exc
             self._record(f"{self.environment_label} 已减仓 {quantity}")
             return result
         except Exception as exc:
@@ -825,7 +930,10 @@ class ExecutionAdapter:
                 elif previous_position is not None and position is not None:
                     if position.get("half_closed") and not previous_position.get("half_closed"):
                         self.tp1_confirmed = False
-                        receipts["partial"]=self.partial_close(position)
+                        partial_request=position
+                        if self.config.mode=="demo" and position.get("venue_qty"):
+                            partial_request=dict(position, _prior_stop=previous_position.get("venue_sl") or previous_position["sl"])
+                        receipts["partial"]=self.partial_close(partial_request)
                         self.tp1_confirmed = True
                     if not done and float(position.get("sl") or 0) != float(previous_position.get("sl") or 0):
                         if self.config.mode=="demo" and position.get("venue_qty") and receipts.get("partial"):
@@ -836,6 +944,9 @@ class ExecutionAdapter:
                     receipts["close"]=self.close_position(position)
             self._record(self.last_action if self.last_action != "未执行" else f"{self.environment_label} 状态已同步")
             return receipts
+        except UnfilledLimit:
+            # LiveEngine owns the rollback of the tentative local fill.
+            raise
         except Exception as exc:
             self._record(f"{self.environment_label} 执行异常，已暂停新交易", str(exc))
             raise
@@ -850,7 +961,9 @@ class ExecutionAdapter:
         if not isinstance(orders, list) or orders:
             return False
         try:
-            opening = ex.query_order('set-open-' + self._tag(episode_id))
+            cid='set-open-'+self._tag(episode_id)
+            actual=getattr(self,"_opening_client","")
+            opening=ex.query_order(actual if actual.startswith(cid+"-") else cid)
         except BinanceAPIError as exc:
             if '拒绝请求：-2013 ' not in str(exc):
                 raise
